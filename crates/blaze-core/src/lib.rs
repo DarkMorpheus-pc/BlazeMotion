@@ -5,3 +5,4 @@ pub mod protocol;
 pub mod session;
 pub mod gpu;
 pub mod buffer;
+pub mod ring;

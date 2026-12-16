@@ -1,5 +1,6 @@
 mod capture;
 mod niri;
+mod screencast;
 
 use blaze_core::config::{self, Config};
 use blaze_core::detect::{self, GameInfo, LinuxProc, WindowInfo};
@@ -199,6 +200,22 @@ fn bind_socket() -> Result<UnixListener, String> {
 }
 
 fn main() {
+    // Dev aid: `blaze-motiond --probe-screencast <connector>` starts and stops a session.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--probe-screencast") {
+        let conn = args.get(2).map(String::as_str).unwrap_or("eDP-1");
+        match screencast::ScreenCast::start(conn) {
+            Ok(sc) => {
+                println!("screencast ok: connector={conn} pipewire_node={}", sc.node_id);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let cfg = match Config::load() {
         Ok(c) => c,
         Err(e) => {
