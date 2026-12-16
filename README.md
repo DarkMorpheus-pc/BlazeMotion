@@ -65,3 +65,18 @@ mode use `blazectl buffer on|off`.
 - Verified on this machine: 1080p60 -> 1.2 MB decoded PNG of the real desktop (decoded with NVDEC via GStreamer).
 - Packaging note: `ffmpeg-free` has **no H.264/HEVC decoders**; BlazeOS must ship full ffmpeg (RPM Fusion) for editor
   previews, thumbnails and export.
+
+## Roadmap order (decided)
+1. Performance gate (done): leak-free FFI paths, nice(10) helper, `spikes/bench_fps.py` A/B/A FPS benchmark.
+2. Audio (done): game (default-sink monitor) + optional mic as separate AAC tracks, A/V on one clock.
+3. Daemon API for the UI: clip library listing, settings read/apply (config.toml write), GPU info, live events.
+4. UI shell (Tauri) wired to that API.
+5. NVENC / cross-GPU fallback, per-app audio buses (virtual sinks), RNNoise.
+
+## Measurements (this laptop: Intel UHD display GPU encodes, vkcube 1080p on the NVIDIA GPU, ~610 fps synthetic)
+| | avg FPS | 1% low | p99 frametime |
+|---|---|---|---|
+| baseline A / C | 612.8 / 611.7 | 510 / 498 | 1.96 / 2.01 ms |
+| recording (helper `nice 10`) | 611.3 (-0.2%) | 445 (-11.7%) | 2.25 ms (+0.27 ms) |
+Helper memory: RSS 123 MB = 65 MB anonymous + 57 MB file-backed (shared libs/driver, shared with other processes).
+Real-game numbers still needed (use MangoHud on a real title).

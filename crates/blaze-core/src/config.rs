@@ -72,12 +72,28 @@ impl Action {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AudioConfig {
+    /// Desktop/game audio (monitor of the default output).
+    pub game: bool,
+    /// Microphone (default input). Off by default for privacy.
+    pub mic: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioConfig { game: true, mic: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub replay_buffer_sec: u32,
     pub extended_buffer_sec: u32,
     pub post_trigger_tail_sec: u32,
     pub bitrate_kbps: u32,
     pub fps: u32,
+    pub audio: AudioConfig,
     /// Where saved clips go (default `~/Videos/BlazeMotion`).
     pub clips_dir: Option<String>,
     pub hotkeys: Vec<Hotkey>,
@@ -95,6 +111,7 @@ impl Default for Config {
             post_trigger_tail_sec: 0,
             bitrate_kbps: 20_000,
             fps: 60,
+            audio: AudioConfig::default(),
             clips_dir: None,
             hotkeys: vec![
                 Hotkey { action: Action::SaveClip, combo: "F8".into() },
@@ -268,6 +285,8 @@ app_ids = ["foo.exe"]
         .unwrap();
         assert_eq!(c.replay_buffer_sec, 60);
         assert_eq!(c.buffer_mode, BufferMode::Always);
+        assert!(c.audio.game && !c.audio.mic, "mic must default to off");
+        assert!(Config::parse("[audio]\nmic = true").unwrap().audio.mic);
         assert_eq!(Config::parse("buffer_mode = \"in-game\"").unwrap().buffer_mode, BufferMode::InGame);
         assert_eq!(c.hotkeys.len(), 1);
         assert_eq!(c.games[0].name, "Foo");

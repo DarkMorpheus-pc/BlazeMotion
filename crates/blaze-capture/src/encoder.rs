@@ -74,6 +74,12 @@ unsafe extern "C" fn free_drm_desc(_opaque: *mut c_void, data: *mut u8) {
     }
 }
 
+unsafe fn free_audio(a: &mut AudioEnc) {
+    ff::av_packet_free(&mut a.pkt);
+    ff::av_frame_free(&mut a.frame);
+    ff::avcodec_free_context(&mut a.enc);
+}
+
 struct Segmenter {
     ring: Ring,
     seq: u64,
@@ -84,7 +90,22 @@ struct Segmenter {
     bytes_in_seg: u64,
 }
 
+const AUDIO_RATE: i32 = 48_000;
+const AAC_FRAME: usize = 1024;
+
+struct AudioEnc {
+    enc: *mut ff::AVCodecContext,
+    frame: *mut ff::AVFrame,
+    pkt: *mut ff::AVPacket,
+    /// per-channel samples waiting for a full AAC frame
+    pending: [Vec<f32>; 2],
+    /// pts (in samples) of the first pending sample; None until the first chunk arrives
+    next_pts: Option<i64>,
+    stream_index: i32,
+}
+
 pub struct Pipeline {
+    audio: Vec<AudioEnc>,
     cfg: Config,
     drm_dev: *mut ff::AVBufferRef,
     drm_frames: *mut ff::AVBufferRef,
@@ -106,94 +127,18 @@ impl Pipeline {
         unsafe { Self::build(cfg) }
     }
 
+    /// Builds the pipeline. The `Pipeline` value exists from the first line, with every
+    /// libav pointer null, so an early `?` return frees whatever was already allocated.
     unsafe fn build(cfg: Config) -> Result<Pipeline, String> {
+        if cfg.width <= 0 || cfg.height <= 0 || cfg.width > 16384 || cfg.height > 16384 {
+            return Err(format!("invalid capture size {}x{}", cfg.width, cfg.height));
+        }
         let sw = sw_format(cfg.drm_fourcc)?;
-        let node = CString::new(cfg.render_node.clone()).unwrap();
-
-        let mut drm_dev = null_mut();
-        check(
-            ff::av_hwdevice_ctx_create(&mut drm_dev, ff::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM, node.as_ptr(), null_mut(), 0),
-            "open DRM device",
-        )?;
-        let drm_frames = ff::av_hwframe_ctx_alloc(drm_dev);
-        if drm_frames.is_null() {
-            return Err("av_hwframe_ctx_alloc failed".into());
-        }
-        let fc = (*drm_frames).data as *mut ff::AVHWFramesContext;
-        (*fc).format = Pix::AV_PIX_FMT_DRM_PRIME;
-        (*fc).sw_format = sw;
-        (*fc).width = cfg.width;
-        (*fc).height = cfg.height;
-        check(ff::av_hwframe_ctx_init(drm_frames), "init DRM frames ctx")?;
-
-        // ---- filter graph: drm_prime -> vaapi -> nv12
-        let graph = ff::avfilter_graph_alloc();
-        let buffer = ff::avfilter_get_by_name(c"buffer".as_ptr());
-        let src = ff::avfilter_graph_alloc_filter(graph, buffer, c"in".as_ptr());
-        let params = ff::av_buffersrc_parameters_alloc();
-        (*params).format = Pix::AV_PIX_FMT_DRM_PRIME as i32;
-        (*params).width = cfg.width;
-        (*params).height = cfg.height;
-        (*params).time_base = ff::AVRational { num: 1, den: 1_000_000 };
-        (*params).frame_rate = ff::AVRational { num: cfg.fps, den: 1 };
-        (*params).hw_frames_ctx = drm_frames;
-        check(ff::av_buffersrc_parameters_set(src, params), "buffersrc params")?;
-        ff::av_free(params as *mut c_void);
-        check(ff::avfilter_init_str(src, null()), "init buffersrc")?;
-
-        let mut sink = null_mut();
-        check(
-            ff::avfilter_graph_create_filter(
-                &mut sink,
-                ff::avfilter_get_by_name(c"buffersink".as_ptr()),
-                c"out".as_ptr(),
-                null(),
-                null_mut(),
-                graph,
-            ),
-            "create buffersink",
-        )?;
-
-        let mut outputs = ff::avfilter_inout_alloc();
-        let mut inputs = ff::avfilter_inout_alloc();
-        (*outputs).name = ff::av_strdup(c"in".as_ptr());
-        (*outputs).filter_ctx = src;
-        (*outputs).pad_idx = 0;
-        (*outputs).next = null_mut();
-        (*inputs).name = ff::av_strdup(c"out".as_ptr());
-        (*inputs).filter_ctx = sink;
-        (*inputs).pad_idx = 0;
-        (*inputs).next = null_mut();
-        let desc = c"hwmap=derive_device=vaapi,scale_vaapi=format=nv12";
-        check(ff::avfilter_graph_parse_ptr(graph, desc.as_ptr(), &mut inputs, &mut outputs, null_mut()), "parse filter graph")?;
-        ff::avfilter_inout_free(&mut inputs);
-        ff::avfilter_inout_free(&mut outputs);
-        check(ff::avfilter_graph_config(graph, null_mut()), "configure filter graph")?;
-
-        // ---- encoder
-        let name = CString::new(cfg.encoder.clone()).unwrap();
-        let codec = ff::avcodec_find_encoder_by_name(name.as_ptr());
-        if codec.is_null() {
-            return Err(format!("encoder {} not available in this ffmpeg", cfg.encoder));
-        }
-        let enc = ff::avcodec_alloc_context3(codec);
-        (*enc).width = cfg.width;
-        (*enc).height = cfg.height;
-        (*enc).pix_fmt = Pix::AV_PIX_FMT_VAAPI;
-        (*enc).time_base = ff::AVRational { num: 1, den: 1_000_000 };
-        (*enc).framerate = ff::AVRational { num: cfg.fps, den: 1 };
-        (*enc).bit_rate = cfg.bitrate_bps;
-        (*enc).rc_max_rate = cfg.bitrate_bps;
-        (*enc).rc_buffer_size = cfg.bitrate_bps as i32;
-        (*enc).gop_size = 100_000; // keyframes are forced at segment boundaries
-        (*enc).max_b_frames = 0;
-        let sink_frames = ff::av_buffersink_get_hw_frames_ctx(sink);
-        if sink_frames.is_null() {
-            return Err("filter graph produced no VAAPI frames context".into());
-        }
-        (*enc).hw_frames_ctx = ff::av_buffer_ref(sink_frames);
-        check(ff::avcodec_open2(enc, codec, null_mut()), "open encoder")?;
-
+        let node = CString::new(cfg.render_node.clone()).map_err(|_| "render node contains NUL")?;
+        let name = CString::new(cfg.encoder.clone()).map_err(|_| "encoder name contains NUL")?;
+        let bitrate = cfg.bitrate_bps;
+        let (width, height, fps) = (cfg.width, cfg.height, cfg.fps);
+        let rb = i32::try_from(bitrate).map_err(|_| "bitrate too large")?;
         let seg = Segmenter {
             seq: cfg.ring.list().last().map(|s| s.seq + 2).unwrap_or(1), // +2 leaves a gap after a restart
             ring: Ring::new(cfg.ring.dir.clone(), cfg.ring.seg_secs),
@@ -203,14 +148,16 @@ impl Pipeline {
             start_pts_us: 0,
             bytes_in_seg: 0,
         };
-        Ok(Pipeline {
+        let fourcc = cfg.drm_fourcc;
+        let mut p = Pipeline {
+            audio: Vec::new(),
             cfg,
-            drm_dev,
-            drm_frames,
-            graph,
-            src,
-            sink,
-            enc,
+            drm_dev: null_mut(),
+            drm_frames: null_mut(),
+            graph: null_mut(),
+            src: null_mut(),
+            sink: null_mut(),
+            enc: null_mut(),
             pkt: ff::av_packet_alloc(),
             filt: ff::av_frame_alloc(),
             last: null_mut(),
@@ -218,13 +165,125 @@ impl Pipeline {
             want_key: true,
             last_encode_pts_us: i64::MIN,
             counters: Counters::default(),
-        })
+        };
+        let _ = fourcc;
+        if p.pkt.is_null() || p.filt.is_null() {
+            return Err("out of memory".into());
+        }
+
+        check(
+            ff::av_hwdevice_ctx_create(&mut p.drm_dev, ff::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM, node.as_ptr(), null_mut(), 0),
+            "open DRM device",
+        )?;
+        p.drm_frames = ff::av_hwframe_ctx_alloc(p.drm_dev);
+        if p.drm_frames.is_null() {
+            return Err("av_hwframe_ctx_alloc failed".into());
+        }
+        let fc = (*p.drm_frames).data as *mut ff::AVHWFramesContext;
+        (*fc).format = Pix::AV_PIX_FMT_DRM_PRIME;
+        (*fc).sw_format = sw;
+        (*fc).width = width;
+        (*fc).height = height;
+        check(ff::av_hwframe_ctx_init(p.drm_frames), "init DRM frames ctx")?;
+
+        // ---- filter graph: drm_prime -> vaapi -> nv12
+        p.graph = ff::avfilter_graph_alloc();
+        let buffer = ff::avfilter_get_by_name(c"buffer".as_ptr());
+        let bsink = ff::avfilter_get_by_name(c"buffersink".as_ptr());
+        if p.graph.is_null() || buffer.is_null() || bsink.is_null() {
+            return Err("libavfilter lacks buffer/buffersink".into());
+        }
+        p.src = ff::avfilter_graph_alloc_filter(p.graph, buffer, c"in".as_ptr());
+        if p.src.is_null() {
+            return Err("alloc buffer filter failed".into());
+        }
+        let params = ff::av_buffersrc_parameters_alloc();
+        if params.is_null() {
+            return Err("out of memory".into());
+        }
+        (*params).format = Pix::AV_PIX_FMT_DRM_PRIME as i32;
+        (*params).width = width;
+        (*params).height = height;
+        (*params).time_base = ff::AVRational { num: 1, den: 1_000_000 };
+        (*params).frame_rate = ff::AVRational { num: fps, den: 1 };
+        (*params).hw_frames_ctx = p.drm_frames;
+        let r = ff::av_buffersrc_parameters_set(p.src, params);
+        ff::av_free(params as *mut c_void);
+        check(r, "buffersrc params")?;
+        check(ff::avfilter_init_str(p.src, null()), "init buffersrc")?;
+        check(
+            ff::avfilter_graph_create_filter(&mut p.sink, bsink, c"out".as_ptr(), null(), null_mut(), p.graph),
+            "create buffersink",
+        )?;
+
+        let mut outputs = ff::avfilter_inout_alloc();
+        let mut inputs = ff::avfilter_inout_alloc();
+        if outputs.is_null() || inputs.is_null() {
+            ff::avfilter_inout_free(&mut inputs);
+            ff::avfilter_inout_free(&mut outputs);
+            return Err("out of memory".into());
+        }
+        (*outputs).name = ff::av_strdup(c"in".as_ptr());
+        (*outputs).filter_ctx = p.src;
+        (*outputs).pad_idx = 0;
+        (*outputs).next = null_mut();
+        (*inputs).name = ff::av_strdup(c"out".as_ptr());
+        (*inputs).filter_ctx = p.sink;
+        (*inputs).pad_idx = 0;
+        (*inputs).next = null_mut();
+        let desc = c"hwmap=derive_device=vaapi,scale_vaapi=format=nv12";
+        let r = ff::avfilter_graph_parse_ptr(p.graph, desc.as_ptr(), &mut inputs, &mut outputs, null_mut());
+        ff::avfilter_inout_free(&mut inputs);
+        ff::avfilter_inout_free(&mut outputs);
+        check(r, "parse filter graph")?;
+        check(ff::avfilter_graph_config(p.graph, null_mut()), "configure filter graph")?;
+
+        // ---- encoder
+        let codec = ff::avcodec_find_encoder_by_name(name.as_ptr());
+        if codec.is_null() {
+            return Err(format!("encoder {} not available in this ffmpeg", p.cfg.encoder));
+        }
+        p.enc = ff::avcodec_alloc_context3(codec);
+        if p.enc.is_null() {
+            return Err("out of memory".into());
+        }
+        let enc = p.enc;
+        (*enc).width = width;
+        (*enc).height = height;
+        (*enc).pix_fmt = Pix::AV_PIX_FMT_VAAPI;
+        (*enc).time_base = ff::AVRational { num: 1, den: 1_000_000 };
+        (*enc).framerate = ff::AVRational { num: fps, den: 1 };
+        (*enc).bit_rate = bitrate;
+        (*enc).rc_max_rate = bitrate;
+        (*enc).rc_buffer_size = rb;
+        (*enc).gop_size = 100_000; // keyframes are forced at segment boundaries
+        (*enc).max_b_frames = 0;
+        let sink_frames = ff::av_buffersink_get_hw_frames_ctx(p.sink);
+        if sink_frames.is_null() {
+            return Err("filter graph produced no VAAPI frames context".into());
+        }
+        (*enc).hw_frames_ctx = ff::av_buffer_ref(sink_frames);
+        check(ff::avcodec_open2(enc, codec, null_mut()), "open encoder")?;
+        Ok(p)
     }
 
     /// Feed one DMA-BUF frame (fd is duplicated; caller may requeue the PipeWire buffer).
     pub fn push_dmabuf(&mut self, fd: RawFd, stride: i32, offset: i32, modifier: u64, pts_us: i64) -> Result<(), String> {
+        if stride <= 0 || offset < 0 || (stride as i64) < (self.cfg.width as i64) * 4 {
+            return Err(format!("bad DMA-BUF layout (stride {stride}, offset {offset})"));
+        }
         unsafe {
-            let dup = BorrowedFd::borrow_raw(fd).try_clone_to_owned().map_err(|e| format!("dup fd: {e}"))?;
+            let mut f = ff::av_frame_alloc();
+            if f.is_null() {
+                return Err("out of memory".into());
+            }
+            let dup = match BorrowedFd::borrow_raw(fd).try_clone_to_owned() {
+                Ok(d) => d,
+                Err(e) => {
+                    ff::av_frame_free(&mut f);
+                    return Err(format!("dup fd: {e}"));
+                }
+            };
             let mut desc: Box<ff::AVDRMFrameDescriptor> = Box::new(std::mem::zeroed());
             desc.nb_objects = 1;
             desc.objects[0].fd = dup.into_raw_fd();
@@ -238,22 +297,26 @@ impl Pipeline {
             desc.layers[0].planes[0].pitch = stride as isize;
             let desc_ptr = Box::into_raw(desc);
 
-            let f = ff::av_frame_alloc();
-            (*f).format = Pix::AV_PIX_FMT_DRM_PRIME as i32;
-            (*f).width = self.cfg.width;
-            (*f).height = self.cfg.height;
-            (*f).pts = pts_us;
-            (*f).data[0] = desc_ptr as *mut u8;
-            (*f).buf[0] = ff::av_buffer_create(
+            let buf = ff::av_buffer_create(
                 desc_ptr as *mut u8,
                 std::mem::size_of::<ff::AVDRMFrameDescriptor>(),
                 Some(free_drm_desc),
                 null_mut(),
                 0,
             );
+            if buf.is_null() {
+                free_drm_desc(null_mut(), desc_ptr as *mut u8); // closes the dup, frees the box
+                ff::av_frame_free(&mut f);
+                return Err("out of memory".into());
+            }
+            (*f).format = Pix::AV_PIX_FMT_DRM_PRIME as i32;
+            (*f).width = self.cfg.width;
+            (*f).height = self.cfg.height;
+            (*f).pts = pts_us;
+            (*f).data[0] = desc_ptr as *mut u8;
+            (*f).buf[0] = buf; // frame now owns desc + fd
             (*f).hw_frames_ctx = ff::av_buffer_ref(self.drm_frames);
             let r = ff::av_buffersrc_add_frame_flags(self.src, f, 0);
-            let mut f = f;
             ff::av_frame_free(&mut f);
             check(r, "buffersrc add frame")?;
             self.counters.frames_in += 1;
@@ -292,7 +355,9 @@ impl Pipeline {
             let r = self.encode(f, now_us);
             let mut f = f;
             ff::av_frame_free(&mut f);
-            self.counters.heartbeat_frames += 1;
+            if r.is_ok() {
+                self.counters.heartbeat_frames += 1;
+            }
             r
         }
     }
@@ -343,9 +408,11 @@ impl Pipeline {
         ff::avio_closep(&mut (*self.seg.oc).pb);
         ff::avformat_free_context(self.seg.oc);
         self.seg.oc = null_mut();
-        let _ = std::fs::rename(&self.seg.part, &self.seg.done);
+        match std::fs::rename(&self.seg.part, &self.seg.done) {
+            Ok(()) => self.counters.segments += 1,
+            Err(e) => eprintln!("segment rename failed: {e}"),
+        }
         self.seg.seq += 1;
-        self.counters.segments += 1;
         self.seg.ring.prune(self.cfg.window_secs);
     }
 
@@ -354,21 +421,152 @@ impl Pipeline {
         blaze_core::ring::ensure_private_dir(&self.seg.ring.dir).map_err(|e| e.to_string())?;
         self.seg.done = self.seg.ring.dir.join(format!("seg_{:010}.ts", self.seg.seq));
         self.seg.part = self.seg.ring.dir.join(format!("seg_{:010}.ts.part", self.seg.seq));
-        let path = CString::new(self.seg.part.to_string_lossy().as_bytes()).unwrap();
+        let path = CString::new(self.seg.part.to_string_lossy().as_bytes()).map_err(|_| "path contains NUL")?;
         let mut oc = null_mut();
         check(
             ff::avformat_alloc_output_context2(&mut oc, null(), c"mpegts".as_ptr(), path.as_ptr()),
             "alloc mpegts muxer",
         )?;
-        let st = ff::avformat_new_stream(oc, null());
-        check(ff::avcodec_parameters_from_context((*st).codecpar, self.enc), "copy codec params")?;
-        (*st).time_base = ff::AVRational { num: 1, den: 90_000 };
-        check(ff::avio_open(&mut (*oc).pb, path.as_ptr(), ff::AVIO_FLAG_WRITE as i32), "open segment file")?;
-        check(ff::avformat_write_header(oc, null_mut()), "write segment header")?;
+        let res = (|| -> Result<(), String> {
+            let st = ff::avformat_new_stream(oc, null());
+            if st.is_null() {
+                return Err("new stream failed".into());
+            }
+            check(ff::avcodec_parameters_from_context((*st).codecpar, self.enc), "copy codec params")?;
+            (*st).time_base = ff::AVRational { num: 1, den: 90_000 };
+            check(ff::avio_open(&mut (*oc).pb, path.as_ptr(), ff::AVIO_FLAG_WRITE as i32), "open segment file")?;
+            for a in &self.audio {
+                let ast = ff::avformat_new_stream(oc, null());
+                if ast.is_null() {
+                    return Err("new audio stream failed".into());
+                }
+                check(ff::avcodec_parameters_from_context((*ast).codecpar, a.enc), "copy audio params")?;
+                (*ast).time_base = ff::AVRational { num: 1, den: 90_000 };
+            }
+            check(ff::avformat_write_header(oc, null_mut()), "write segment header")?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            if !(*oc).pb.is_null() {
+                ff::avio_closep(&mut (*oc).pb);
+            }
+            ff::avformat_free_context(oc);
+            let _ = std::fs::remove_file(&self.seg.part);
+            return Err(e);
+        }
         self.seg.oc = oc;
         self.seg.start_pts_us = pkt_pts_us;
         self.seg.bytes_in_seg = 0;
         Ok(())
+    }
+
+    /// Add an AAC stereo track (48 kHz). Must be called before the first segment opens.
+    pub fn add_audio_track(&mut self, bitrate_bps: i64) -> Result<usize, String> {
+        unsafe {
+            if !self.seg.oc.is_null() {
+                return Err("audio tracks must be added before recording starts".into());
+            }
+            let codec = ff::avcodec_find_encoder_by_name(c"aac".as_ptr());
+            if codec.is_null() {
+                return Err("aac encoder not available in this ffmpeg".into());
+            }
+            let enc = ff::avcodec_alloc_context3(codec);
+            if enc.is_null() {
+                return Err("out of memory".into());
+            }
+            let mut a = AudioEnc {
+                enc,
+                frame: ff::av_frame_alloc(),
+                pkt: ff::av_packet_alloc(),
+                pending: [Vec::new(), Vec::new()],
+                next_pts: None,
+                stream_index: self.audio.len() as i32 + 1,
+            };
+            (*enc).sample_rate = AUDIO_RATE;
+            (*enc).sample_fmt = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
+            (*enc).bit_rate = bitrate_bps;
+            (*enc).time_base = ff::AVRational { num: 1, den: AUDIO_RATE };
+            ff::av_channel_layout_default(&mut (*enc).ch_layout, 2);
+            let r = ff::avcodec_open2(enc, codec, null_mut());
+            if a.frame.is_null() || a.pkt.is_null() || r < 0 {
+                free_audio(&mut a);
+                return Err(if r < 0 { format!("open aac: {}", err_str(r)) } else { "out of memory".into() });
+            }
+            self.audio.push(a);
+            Ok(self.audio.len() - 1)
+        }
+    }
+
+    /// Feed interleaved stereo f32 samples that were captured ending at `now_us`.
+    pub fn push_audio(&mut self, track: usize, interleaved: &[f32], now_us: i64) -> Result<(), String> {
+        let n = interleaved.len() / 2;
+        if n == 0 || track >= self.audio.len() {
+            return Ok(());
+        }
+        unsafe {
+            let (left, right) = {
+                let a = &mut self.audio[track];
+                // timeline position of the first sample of this chunk
+                let chunk_start = now_us * AUDIO_RATE as i64 / 1_000_000 - n as i64;
+                let expected = a.next_pts.map(|p| p + a.pending[0].len() as i64);
+                match expected {
+                    None => a.next_pts = Some(chunk_start),
+                    // hard resync only on real discontinuities (>50 ms), never on jitter
+                    Some(e) if (e - chunk_start).abs() > (AUDIO_RATE as i64 / 20) => {
+                        a.pending[0].clear();
+                        a.pending[1].clear();
+                        a.next_pts = Some(chunk_start);
+                    }
+                    _ => {}
+                }
+                for fr in interleaved.chunks_exact(2) {
+                    a.pending[0].push(fr[0]);
+                    a.pending[1].push(fr[1]);
+                }
+                (a.pending[0].len(), a.pending[1].len())
+            };
+            debug_assert_eq!(left, right);
+            while self.audio[track].pending[0].len() >= AAC_FRAME {
+                self.encode_audio_frame(track)?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn encode_audio_frame(&mut self, track: usize) -> Result<(), String> {
+        let a = &mut self.audio[track];
+        let f = a.frame;
+        (*f).nb_samples = AAC_FRAME as i32;
+        (*f).format = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+        (*f).sample_rate = AUDIO_RATE;
+        check(ff::av_channel_layout_copy(&mut (*f).ch_layout, &(*a.enc).ch_layout), "audio layout")?;
+        check(ff::av_frame_get_buffer(f, 0), "audio frame buffer")?;
+        for ch in 0..2 {
+            let dst = std::slice::from_raw_parts_mut(*(*f).extended_data.add(ch) as *mut f32, AAC_FRAME);
+            dst.copy_from_slice(&a.pending[ch][..AAC_FRAME]);
+            a.pending[ch].drain(..AAC_FRAME);
+        }
+        let pts = a.next_pts.unwrap_or(0);
+        (*f).pts = pts;
+        a.next_pts = Some(pts + AAC_FRAME as i64);
+        let r = ff::avcodec_send_frame(a.enc, f);
+        ff::av_frame_unref(f);
+        check(r, "send audio frame")?;
+        loop {
+            let r = ff::avcodec_receive_packet(a.enc, a.pkt);
+            if r == AVERROR_EAGAIN || r == AVERROR_EOF {
+                return Ok(());
+            }
+            check(r, "receive audio packet")?;
+            if self.seg.oc.is_null() {
+                ff::av_packet_unref(a.pkt); // before the first video keyframe
+                continue;
+            }
+            let st = *(*self.seg.oc).streams.add(a.stream_index as usize);
+            ff::av_packet_rescale_ts(a.pkt, (*a.enc).time_base, (*st).time_base);
+            (*a.pkt).stream_index = a.stream_index;
+            check(ff::av_interleaved_write_frame(self.seg.oc, a.pkt), "write audio packet")?;
+        }
     }
 
     /// Flush encoder and finalize the in-progress segment.
@@ -386,6 +584,9 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe {
             self.close_segment();
+            for a in &mut self.audio {
+                free_audio(a);
+            }
             ff::av_packet_free(&mut self.pkt);
             ff::av_frame_free(&mut self.filt);
             ff::av_frame_free(&mut self.last);

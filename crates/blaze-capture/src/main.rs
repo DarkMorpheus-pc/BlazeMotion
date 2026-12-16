@@ -98,6 +98,7 @@ struct Opts {
     bitrate_kbps: i64,
     fps: u32,
     exit_on_stdin_eof: bool,
+    audio: Vec<String>,
 }
 
 fn parse_args() -> Opts {
@@ -112,6 +113,7 @@ fn parse_args() -> Opts {
         bitrate_kbps: 20_000,
         fps: 60,
         exit_on_stdin_eof: false,
+        audio: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -127,13 +129,15 @@ fn parse_args() -> Opts {
             "--bitrate-kbps" => o.bitrate_kbps = val().parse().unwrap_or(20_000),
             "--fps" => o.fps = val().parse().unwrap_or(60),
             "--exit-on-stdin-eof" => o.exit_on_stdin_eof = true,
+            "--audio" => o.audio = val().split(',').filter(|k| !k.is_empty()).map(str::to_owned).collect(),
             other => eprintln!("ignoring unknown argument {other}"),
         }
     }
     if o.node == 0 {
         eprintln!(
             "usage: blaze-capture --node <pipewire node> [--secs N] [--ring DIR] [--seg 2] [--window 30]\n\
-             \x20      [--encoder hevc_vaapi] [--render /dev/dri/renderD128] [--bitrate-kbps 20000] [--fps 60]"
+             \x20      [--encoder hevc_vaapi] [--render /dev/dri/renderD128] [--bitrate-kbps 20000] [--fps 60]\n\
+             \x20      [--audio game,mic]"
         );
         std::process::exit(64);
     }
@@ -186,6 +190,7 @@ fn main() -> Result<(), pw::Error> {
     let (p_param, p_proc, f_param, f_proc) = (pipeline.clone(), pipeline.clone(), failed.clone(), failed.clone());
     let streaming = Rc::new(Cell::new(false));
     let (st_cb, f_state) = (streaming.clone(), failed.clone());
+    let audio_kinds = o.audio.clone();
     let (enc_name, render, bitrate, window, fps) = (o.encoder.clone(), o.render.clone(), o.bitrate_kbps, o.window, o.fps as i32);
 
     let _listener = stream
@@ -230,8 +235,19 @@ fn main() -> Result<(), pw::Error> {
                 ring: Ring::new(ring.dir.clone(), ring.seg_secs),
                 window_secs: window,
             };
+            // renegotiation (resize/format change): drop the old pipeline first, never keep a stale one
+            drop(p_param.borrow_mut().take());
             match Pipeline::new(cfg) {
-                Ok(p) => *p_param.borrow_mut() = Some(p),
+                Ok(mut p) => {
+                    for kind in &audio_kinds {
+                        let br = if kind == "mic" { 96_000 } else { 160_000 };
+                        if let Err(e) = p.add_audio_track(br) {
+                            *f_param.borrow_mut() = Some(format!("audio track {kind}: {e}"));
+                            return;
+                        }
+                    }
+                    *p_param.borrow_mut() = Some(p)
+                }
                 Err(e) => {
                     *f_param.borrow_mut() = Some(format!("pipeline: {e}"));
                     return;
@@ -265,6 +281,63 @@ fn main() -> Result<(), pw::Error> {
         &mut params,
     )?;
 
+
+    // ---- audio streams (one per requested track, same loop thread as video)
+    let mut audio_keep: Vec<(pw::stream::StreamBox<'_>, Box<dyn std::any::Any>)> = Vec::new();
+    for (idx, kind) in o.audio.iter().enumerate() {
+        let mut props = properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Game",
+        };
+        if kind == "game" {
+            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true"); // monitor of the default output
+        }
+        let ast = pw::stream::StreamBox::new(&core, &format!("blaze-audio-{kind}"), props)?;
+        let (pl, fl) = (pipeline.clone(), failed.clone());
+        let listener = ast
+            .add_local_listener_with_user_data(())
+            .process(move |stream, _| {
+                let Some(mut b) = stream.dequeue_buffer() else { return };
+                let datas = b.datas_mut();
+                let Some(d) = datas.first_mut() else { return };
+                let size = d.chunk().size() as usize;
+                let Some(bytes) = d.data() else { return };
+                let bytes = &bytes[..size.min(bytes.len())];
+                let samples: Vec<f32> =
+                    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let now = start.elapsed().as_micros() as i64;
+                if let Some(p) = pl.borrow_mut().as_mut() {
+                    if let Err(e) = p.push_audio(idx, &samples, now) {
+                        *fl.borrow_mut() = Some(e);
+                    }
+                }
+            })
+            .register()?;
+        let mut info = spa::param::audio::AudioInfoRaw::new();
+        info.set_format(spa::param::audio::AudioFormat::F32LE);
+        info.set_rate(48_000);
+        info.set_channels(2);
+        let mut position = [0u32; spa::param::audio::MAX_CHANNELS];
+        position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+        position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        info.set_position(position);
+        let obj = Object {
+            type_: spa::sys::SPA_TYPE_OBJECT_Format,
+            id: spa::sys::SPA_PARAM_EnumFormat,
+            properties: info.into(),
+        };
+        let bytes = pod_bytes(obj);
+        let mut params = [Pod::from_bytes(&bytes).unwrap()];
+        ast.connect(
+            spa::utils::Direction::Input,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )?;
+        audio_keep.push((ast, Box::new(listener)));
+    }
+
     // 250 ms tick: heartbeat for static screens, error check, optional deadline.
     let (p_tick, f_tick, st_tick) = (pipeline.clone(), failed.clone(), streaming.clone());
     let ml = mainloop.clone();
@@ -297,6 +370,7 @@ fn main() -> Result<(), pw::Error> {
         .collect();
     mainloop.run();
 
+    drop(audio_keep);
     // finalize
     let mut code = 0;
     if let Some(e) = failed.borrow().as_ref() {

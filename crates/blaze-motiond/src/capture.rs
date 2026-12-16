@@ -89,6 +89,17 @@ fn choose(cfg: &Config) -> Result<Chosen, String> {
     Ok(Chosen { connector, render_node, encoder: cap.ffmpeg_encoder().into(), gpu_id })
 }
 
+fn audio_arg(cfg: &Config) -> String {
+    let mut v = Vec::new();
+    if cfg.audio.game {
+        v.push("game");
+    }
+    if cfg.audio.mic {
+        v.push("mic");
+    }
+    v.join(",")
+}
+
 fn helper_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -178,11 +189,19 @@ impl Recorder {
             .args(["--encoder", &chosen.encoder, "--render", &chosen.render_node])
             .args(["--bitrate-kbps", &cfg.bitrate_kbps.to_string(), "--fps", &cfg.fps.to_string()])
             .arg("--exit-on-stdin-eof")
+            .args(["--audio", &audio_arg(cfg)])
             // Keeping the write end open (owned by the waiter thread) tells the helper the daemon
             // is alive; if the daemon dies the pipe closes and the helper finalizes and exits.
             // (PR_SET_PDEATHSIG is tied to the *spawning thread*, which is wrong here.)
             .stdin(Stdio::piped())
             .stdout(Stdio::null());
+        // Be a polite neighbour of the game: lowest-but-one CPU priority for the encoder process.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                Ok(())
+            });
+        }
         let mut child = cmd.spawn().map_err(|e| format!("spawn blaze-capture: {e}"))?;
         let keep_alive = child.stdin.take(); // Child::wait() would close it
         self.gen += 1;
