@@ -55,3 +55,13 @@ mode use `blazectl buffer on|off`.
   `vah264enc/vah265enc/vapostproc`, so the planned GStreamer-VA capture path is not available on Fedora-based BlazeOS as is.
 - Decision pending: (A) BlazeOS rebuilds gst-plugins-bad with VA encoders, or (B) Rust helper `blaze-capture` using
   pipewire-rs (DMA-BUF) + libav (DRM_PRIME -> VAAPI/QSV/NVENC), reusing the ffmpeg encoder names already probed by `gpu.rs`.
+
+## blaze-capture (DMA-BUF -> GPU encode -> ring) — working prototype
+`blaze-capture --node <pw node> [--ring DIR] [--seg 2] [--window 30] [--encoder hevc_vaapi] [--render /dev/dri/renderD128]`
+- PipeWire (pipewire-rs) negotiates **DMA-BUF, LINEAR modifier** (BGRx/BGRA/RGBx/RGBA) with Niri's screencast node.
+- libav (ffmpeg-sys-next): `DRM_PRIME -> hwmap(vaapi) -> scale_vaapi(nv12) -> hevc_vaapi -> mpegts`, no CPU pixel copies.
+- Forced IDR at each segment boundary; segments are `seg_<seq>.ts` (see `blaze_core::ring`). Idle screens get a 4 Hz
+  heartbeat re-encode so segments keep closing.
+- Verified on this machine: 1080p60 -> 1.2 MB decoded PNG of the real desktop (decoded with NVDEC via GStreamer).
+- Packaging note: `ffmpeg-free` has **no H.264/HEVC decoders**; BlazeOS must ship full ffmpeg (RPM Fusion) for editor
+  previews, thumbnails and export.

@@ -1,9 +1,15 @@
-//! blaze-capture: PipeWire DMA-BUF screencast consumer (stage A: negotiation check).
+//! blaze-capture: PipeWire DMA-BUF screencast -> GPU encode -> segment ring.
 
+extern crate ffmpeg_sys_next;
+mod encoder;
+
+use blaze_core::ring::Ring;
+use encoder::{Config, Pipeline};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use spa::pod::{Object, Pod, Property, PropertyFlags, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +23,7 @@ fn pod_bytes(obj: Object) -> Vec<u8> {
 }
 
 /// EnumFormat: BGRx/BGRA/RGBx/RGBA, DMA-BUF only (mandatory LINEAR modifier).
-fn enum_format() -> Vec<u8> {
+fn enum_format(fps: u32) -> Vec<u8> {
     use spa::param::video::VideoFormat as F;
     let mut obj = spa::pod::object!(
         spa::utils::SpaTypes::ObjectParamFormat,
@@ -49,7 +55,7 @@ fn enum_format() -> Vec<u8> {
             Choice,
             Range,
             Fraction,
-            spa::utils::Fraction { num: 60, denom: 1 },
+            spa::utils::Fraction { num: fps, denom: 1 },
             spa::utils::Fraction { num: 0, denom: 1 },
             spa::utils::Fraction { num: 240, denom: 1 }
         ),
@@ -62,7 +68,6 @@ fn enum_format() -> Vec<u8> {
     pod_bytes(obj)
 }
 
-/// Buffers: ask for DMA-BUF data type, a few buffers so we can hold one while encoding.
 fn buffers_param() -> Vec<u8> {
     let obj = Object {
         type_: spa::sys::SPA_TYPE_OBJECT_ParamBuffers,
@@ -82,29 +87,69 @@ fn buffers_param() -> Vec<u8> {
     pod_bytes(obj)
 }
 
-#[derive(Default)]
-struct Stats {
-    frames: u64,
-    first: Option<Instant>,
-    last_desc: String,
+struct Opts {
+    node: u32,
+    secs: u64,
+    ring: PathBuf,
+    seg: u32,
+    window: u32,
+    encoder: String,
+    render: String,
+    bitrate_kbps: i64,
+    fps: u32,
+}
+
+fn parse_args() -> Opts {
+    let mut o = Opts {
+        node: 0,
+        secs: 0,
+        ring: PathBuf::from("/dev/shm/blaze-motion-ring"),
+        seg: 2,
+        window: 30,
+        encoder: "hevc_vaapi".into(),
+        render: "/dev/dri/renderD128".into(),
+        bitrate_kbps: 20_000,
+        fps: 60,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().unwrap_or_default();
+        match a.as_str() {
+            "--node" => o.node = val().parse().unwrap_or(0),
+            "--secs" => o.secs = val().parse().unwrap_or(0),
+            "--ring" => o.ring = PathBuf::from(val()),
+            "--seg" => o.seg = val().parse().unwrap_or(2),
+            "--window" => o.window = val().parse().unwrap_or(30),
+            "--encoder" => o.encoder = val(),
+            "--render" => o.render = val(),
+            "--bitrate-kbps" => o.bitrate_kbps = val().parse().unwrap_or(20_000),
+            "--fps" => o.fps = val().parse().unwrap_or(60),
+            other => eprintln!("ignoring unknown argument {other}"),
+        }
+    }
+    if o.node == 0 {
+        eprintln!(
+            "usage: blaze-capture --node <pipewire node> [--secs N] [--ring DIR] [--seg 2] [--window 30]\n\
+             \x20      [--encoder hevc_vaapi] [--render /dev/dri/renderD128] [--bitrate-kbps 20000] [--fps 60]"
+        );
+        std::process::exit(64);
+    }
+    o
+}
+
+fn fourcc_for(f: spa::param::video::VideoFormat) -> Option<u32> {
+    use spa::param::video::VideoFormat as F;
+    match f {
+        F::BGRx => Some(encoder::DRM_FORMAT_XRGB8888),
+        F::BGRA => Some(encoder::DRM_FORMAT_ARGB8888),
+        F::RGBx => Some(encoder::DRM_FORMAT_XBGR8888),
+        F::RGBA => Some(encoder::DRM_FORMAT_ABGR8888),
+        _ => None,
+    }
 }
 
 fn main() -> Result<(), pw::Error> {
-    let mut node: Option<u32> = None;
-    let mut secs = 5u64;
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--node" => node = it.next().and_then(|v| v.parse().ok()),
-            "--secs" => secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
-            _ => {}
-        }
-    }
-    let Some(node) = node else {
-        eprintln!("usage: blaze-capture --node <pipewire node id> [--secs N]");
-        std::process::exit(64);
-    };
-
+    let o = parse_args();
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -119,33 +164,46 @@ fn main() -> Result<(), pw::Error> {
         },
     )?;
 
-    let stats = Rc::new(RefCell::new(Stats::default()));
-    let format_seen = Rc::new(Cell::new(false));
-    let s2 = stats.clone();
-    let f2 = format_seen.clone();
+    let start = Instant::now();
+    let pipeline: Rc<RefCell<Option<Pipeline>>> = Rc::new(RefCell::new(None));
+    let failed = Rc::new(RefCell::new(None::<String>));
+    let ring = Ring::new(o.ring.clone(), o.seg);
+    let (p_param, p_proc, f_param, f_proc) = (pipeline.clone(), pipeline.clone(), failed.clone(), failed.clone());
+    let ml_fail = mainloop.clone();
+    let (enc_name, render, bitrate, window, fps) = (o.encoder.clone(), o.render.clone(), o.bitrate_kbps, o.window, o.fps as i32);
 
     let _listener = stream
         .add_local_listener_with_user_data(spa::param::video::VideoInfoRaw::default())
-        .state_changed(|_, _, old, new| eprintln!("state: {old:?} -> {new:?}"))
+        .state_changed(|_, _, old, new| eprintln!("pw state: {old:?} -> {new:?}"))
         .param_changed(move |stream, info, id, param| {
             let Some(param) = param else { return };
-            if id != spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            if info.parse(param).is_err() {
+            if id != spa::param::ParamType::Format.as_raw() || info.parse(param).is_err() {
                 return;
             }
             let sz = info.size();
-            eprintln!(
-                "negotiated: {:?} {}x{} fps {}/{} modifier {:#x}",
-                info.format(),
-                sz.width,
-                sz.height,
-                info.framerate().num,
-                info.framerate().denom,
-                info.modifier()
-            );
-            f2.set(true);
+            eprintln!("negotiated {:?} {}x{} modifier {:#x}", info.format(), sz.width, sz.height, info.modifier());
+            let Some(fourcc) = fourcc_for(info.format()) else {
+                *f_param.borrow_mut() = Some(format!("unsupported pixel format {:?}", info.format()));
+                return;
+            };
+            let cfg = Config {
+                render_node: render.clone(),
+                encoder: enc_name.clone(),
+                bitrate_bps: bitrate * 1000,
+                fps,
+                width: sz.width as i32,
+                height: sz.height as i32,
+                drm_fourcc: fourcc,
+                ring: Ring::new(ring.dir.clone(), ring.seg_secs),
+                window_secs: window,
+            };
+            match Pipeline::new(cfg) {
+                Ok(p) => *p_param.borrow_mut() = Some(p),
+                Err(e) => {
+                    *f_param.borrow_mut() = Some(format!("pipeline: {e}"));
+                    return;
+                }
+            }
             let buf = buffers_param();
             let mut params = [Pod::from_bytes(&buf).unwrap()];
             if let Err(e) = stream.update_params(&mut params) {
@@ -154,45 +212,69 @@ fn main() -> Result<(), pw::Error> {
         })
         .process(move |stream, _| {
             let Some(mut b) = stream.dequeue_buffer() else { return };
-            let mut st = s2.borrow_mut();
-            st.first.get_or_insert_with(Instant::now);
-            st.frames += 1;
-            if st.frames == 1 {
-                let d = &b.datas_mut()[0];
-                st.last_desc = format!(
-                    "data type {:?} fd {} stride {} offset {} size {}",
-                    d.type_(),
-                    d.fd(),
-                    d.chunk().stride(),
-                    d.chunk().offset(),
-                    d.chunk().size()
-                );
+            let mut guard = p_proc.borrow_mut();
+            let Some(p) = guard.as_mut() else { return };
+            let d = &b.datas_mut()[0];
+            let (fd, stride, offset) = (d.fd() as i32, d.chunk().stride(), d.chunk().offset() as i32);
+            let pts = start.elapsed().as_micros() as i64;
+            if let Err(e) = p.push_dmabuf(fd, stride, offset, 0, pts) {
+                *f_proc.borrow_mut() = Some(e);
             }
         })
         .register()?;
 
-    let fmt = enum_format();
+    let fmt = enum_format(o.fps);
     let mut params = [Pod::from_bytes(&fmt).unwrap()];
     stream.connect(
         spa::utils::Direction::Input,
-        Some(node),
+        Some(o.node),
         pw::stream::StreamFlags::AUTOCONNECT,
         &mut params,
     )?;
 
+    // 250 ms tick: heartbeat for static screens, error check, optional deadline.
+    let (p_tick, f_tick) = (pipeline.clone(), failed.clone());
     let ml = mainloop.clone();
-    let timer = mainloop.loop_().add_timer(move |_| ml.quit());
-    timer.update_timer(Some(Duration::from_secs(secs)), None).into_result().ok();
+    let tick = mainloop.loop_().add_timer(move |_| {
+        if let Some(e) = f_tick.borrow().as_ref() {
+            eprintln!("fatal: {e}");
+            ml.quit();
+            return;
+        }
+        if let Some(p) = p_tick.borrow_mut().as_mut() {
+            let now = start.elapsed().as_micros() as i64;
+            if let Err(e) = p.heartbeat(now, 250_000) {
+                *f_tick.borrow_mut() = Some(e);
+            }
+        }
+        if o.secs > 0 && start.elapsed() >= Duration::from_secs(o.secs) {
+            ml.quit();
+        }
+    });
+    tick.update_timer(Some(Duration::from_millis(250)), Some(Duration::from_millis(250))).into_result().ok();
+    let _ = &ml_fail;
     mainloop.run();
 
-    let st = stats.borrow();
-    let elapsed = st.first.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-    println!(
-        "format_negotiated={} frames={} approx_fps={:.1} first_buffer=[{}]",
-        format_seen.get(),
-        st.frames,
-        if elapsed > 0.0 { st.frames as f64 / elapsed } else { 0.0 },
-        st.last_desc
-    );
-    Ok(())
+    // finalize
+    let mut code = 0;
+    if let Some(e) = failed.borrow().as_ref() {
+        eprintln!("error: {e}");
+        code = 1;
+    }
+    if let Some(mut p) = pipeline.borrow_mut().take() {
+        if let Err(e) = p.finish() {
+            eprintln!("finish: {e}");
+        }
+        let c = p.counters.clone();
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "done elapsed={secs:.1}s frames_in={} heartbeat={} packets={} segments={} avg_bitrate_kbps={:.0}",
+            c.frames_in,
+            c.heartbeat_frames,
+            c.packets_out,
+            c.segments,
+            c.bytes_out as f64 * 8.0 / 1000.0 / secs
+        );
+    }
+    std::process::exit(code);
 }

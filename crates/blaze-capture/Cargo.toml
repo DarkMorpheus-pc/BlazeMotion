@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 blaze-core = { path = "../blaze-core" }
 pipewire = "0.9"
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "avfilter"] }
