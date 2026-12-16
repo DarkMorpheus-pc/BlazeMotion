@@ -1,0 +1,9 @@
+[package]
+name = "blazectl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blaze-core = { path = "../blaze-core" }
+serde_json.workspace = true

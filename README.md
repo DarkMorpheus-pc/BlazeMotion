@@ -1,0 +1,27 @@
+# Blaze Motion (Rust core)
+
+Lightweight game clip recorder core for SolarUI / Niri. Zero polling: everything is event driven.
+
+| Crate | Role |
+|---|---|
+| `blaze-core` | category inference, game detection, session state machine, config/hotkeys, IPC protocol |
+| `blaze-motiond` | daemon: Niri IPC event stream + Unix socket (`$XDG_RUNTIME_DIR/blaze-motion.sock`) |
+| `blazectl` | CLI used by Niri keybinds and the UI shell |
+
+## Hotkeys (work in games and on the desktop)
+`blazectl install-binds` writes `~/.config/niri/blaze-motion.kdl` from `config.toml` hotkeys; add
+`include "blaze-motion.kdl"` to niri's `config.kdl` once. Binds use `allow-inhibiting=false`, so they fire inside
+fullscreen games. If the app/daemon is not running, a bind exits silently (code 3).
+
+## Game detection
+Niri `app_id` (`steam_app_<id>`, gamescope, user `[[games]]` profiles), then a one-time `/proc` look
+(`SteamAppId`, `LUTRIS_GAME_NAME`, `steamapps/common`) when a window opens. Browsers/terminals are rejected early.
+
+## Post-game trends sync
+While a game runs the daemon only queues `pending_sync` (persisted in `$XDG_STATE_HOME/blaze-motion/state.json`).
+On exit it emits `game_exited {category}`; the UI refreshes Steam trends then calls `ack-sync`
+(refused while a game is running).
+
+## Status
+Done: detection, session logic, hotkey binds, IPC, config. **Not yet implemented:** capture/replay buffer
+(`save-clip` returns an explicit error), UI shell (Tauri), audio, export.

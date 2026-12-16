@@ -1,0 +1,261 @@
+mod capture;
+mod niri;
+
+use blaze_core::config::{self, Config};
+use blaze_core::detect::{self, GameInfo, LinuxProc, WindowInfo};
+use blaze_core::protocol::{Request, Response, Status};
+use blaze_core::session::{Event, PendingSync, Session};
+use capture::{CaptureBackend, Unavailable};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Shared {
+    cfg: Config,
+    session: Session,
+    subs: Vec<Sender<String>>,
+    backend: Box<dyn CaptureBackend>,
+    /// window id -> (app_id, had_title) of the last detection, to skip rework
+    seen: HashMap<u64, (Option<String>, bool)>,
+}
+
+type State = Arc<Mutex<Shared>>;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn state_file() -> std::path::PathBuf {
+    config::state_dir().join("state.json")
+}
+
+fn load_pending() -> Option<PendingSync> {
+    serde_json::from_slice::<Option<PendingSync>>(&std::fs::read(state_file()).ok()?).ok().flatten()
+}
+
+fn persist_pending(p: &Option<PendingSync>) {
+    let path = state_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(p) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn broadcast(sh: &mut Shared, events: &[Event]) {
+    for ev in events {
+        let Ok(mut line) = serde_json::to_string(ev) else { continue };
+        line.push('\n');
+        sh.subs.retain(|s| s.send(line.clone()).is_ok());
+    }
+}
+
+fn handle_window(state: &State, w: WindowInfo) {
+    let mut sh = state.lock().unwrap();
+    let sig = (w.app_id.clone(), w.title.as_deref().is_some_and(|t| !t.is_empty()));
+    if sh.seen.get(&w.id) == Some(&sig) {
+        return; // title churn on an already classified window
+    }
+    sh.seen.insert(w.id, sig);
+    let detected = detect::detect(&w, &sh.cfg.games, &LinuxProc);
+    let evs = sh.session.window_update(w.id, detected, now());
+    finish(&mut sh, evs);
+}
+
+fn finish(sh: &mut Shared, evs: Vec<Event>) {
+    if evs.is_empty() {
+        return;
+    }
+    for e in &evs {
+        match e {
+            Event::GameStarted { game, category } => {
+                eprintln!("game started: {} [{}]", game.name, category.id())
+            }
+            Event::GameExited { game, category, played_secs } => eprintln!(
+                "game exited: {} [{}] after {played_secs}s -> trends sync queued",
+                game.name,
+                category.id()
+            ),
+            _ => {}
+        }
+    }
+    persist_pending(&sh.session.pending_sync);
+    broadcast(sh, &evs);
+}
+
+fn status(sh: &Shared) -> Status {
+    let cur: Option<GameInfo> = sh.session.current_game().cloned();
+    let cat = cur.as_ref().map(|g| blaze_core::category::infer(&g.name, &[]));
+    Status {
+        version: env!("CARGO_PKG_VERSION").into(),
+        in_game: sh.session.in_game(),
+        current_game: cur,
+        current_category: cat,
+        pending_sync: sh.session.pending_sync.clone(),
+        capture_backend: sh.backend.name().into(),
+    }
+}
+
+fn handle_request(state: &State, req: Request) -> Response {
+    let mut sh = state.lock().unwrap();
+    match req {
+        Request::Ping => Response::ok(),
+        Request::Status => Response::data(serde_json::to_value(status(&sh)).unwrap()),
+        Request::SaveClip { long } => {
+            let secs = if long { sh.cfg.extended_buffer_sec } else { sh.cfg.replay_buffer_sec }
+                + sh.cfg.post_trigger_tail_sec;
+            let game = sh.session.current_game().cloned();
+            match sh.backend.save_clip(secs, game.as_ref()) {
+                Ok(c) => {
+                    let ev = Event::ClipSaved { path: c.path, duration_secs: c.duration_secs };
+                    broadcast(&mut sh, &[ev]);
+                    Response::ok()
+                }
+                Err(e) => Response::err(e),
+            }
+        }
+        Request::Bookmark => {
+            let game = sh.session.current_game().cloned();
+            match sh.backend.add_bookmark(game.as_ref()) {
+                Ok(()) => Response::ok(),
+                Err(e) => Response::err(e),
+            }
+        }
+        Request::AckSync => {
+            if sh.session.ack_sync() {
+                persist_pending(&None);
+                Response::ok()
+            } else {
+                Response::err("a game is running; trends sync is deferred until it exits")
+            }
+        }
+        Request::Subscribe => Response::err("subscribe handled by connection loop"),
+    }
+}
+
+fn serve(state: State, stream: UnixStream) {
+    let Ok(read_half) = stream.try_clone() else { return };
+    let mut out = stream;
+    for line in BufReader::new(read_half).lines() {
+        let Ok(line) = line else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(out, "{}", serde_json::to_string(&Response::err(format!("bad request: {e}"))).unwrap());
+                continue;
+            }
+        };
+        if req == Request::Subscribe {
+            let (tx, rx) = channel::<String>();
+            state.lock().unwrap().subs.push(tx);
+            let _ = writeln!(out, "{}", serde_json::to_string(&Response::ok()).unwrap());
+            for msg in rx {
+                if out.write_all(msg.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        let resp = handle_request(&state, req);
+        if writeln!(out, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
+            return;
+        }
+    }
+}
+
+fn bind_socket() -> Result<UnixListener, String> {
+    let path = config::socket_path();
+    if path.exists() {
+        if UnixStream::connect(&path).is_ok() {
+            return Err(format!("another blaze-motiond is already running ({})", path.display()));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let l = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    Ok(l)
+}
+
+fn main() {
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let listener = match bind_socket() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    let mut session = Session::default();
+    session.pending_sync = load_pending();
+
+    let state: State = Arc::new(Mutex::new(Shared {
+        cfg,
+        session,
+        subs: Vec::new(),
+        backend: Box::new(Unavailable),
+        seen: HashMap::new(),
+    }));
+    eprintln!("blaze-motiond {} listening on {}", env!("CARGO_PKG_VERSION"), config::socket_path().display());
+
+    let niri_state = state.clone();
+    let disc_state = state.clone();
+    std::thread::Builder::new()
+        .name("niri".into())
+        .spawn(move || {
+            niri::run(
+                |ev| match ev {
+                    niri::NiriEvent::Windows(list) => {
+                        for w in list {
+                            handle_window(&niri_state, w);
+                        }
+                    }
+                    niri::NiriEvent::Changed(w) => handle_window(&niri_state, w),
+                    niri::NiriEvent::Closed(id) => {
+                        let mut sh = niri_state.lock().unwrap();
+                        sh.seen.remove(&id);
+                        let evs = sh.session.window_closed(id, now());
+                        finish(&mut sh, evs);
+                    }
+                },
+                || {
+                    // Compositor gone: end any running session cleanly.
+                    let mut sh = disc_state.lock().unwrap();
+                    let ids: Vec<u64> = sh.seen.keys().copied().collect();
+                    sh.seen.clear();
+                    for id in ids {
+                        let evs = sh.session.window_closed(id, now());
+                        finish(&mut sh, evs);
+                    }
+                },
+            )
+        })
+        .expect("spawn niri thread");
+
+    for conn in listener.incoming() {
+        match conn {
+            Ok(s) => {
+                let st = state.clone();
+                let _ = std::thread::Builder::new().name("client".into()).spawn(move || serve(st, s));
+            }
+            Err(e) => eprintln!("accept: {e}"),
+        }
+    }
+}
