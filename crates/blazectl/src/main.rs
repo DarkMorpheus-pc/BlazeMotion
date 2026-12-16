@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: blazectl <command>\n  save-clip [--long]\n  bookmark\n  status\n  ack-sync\n  events          stream game/clip events (JSON lines)\n  install-binds   write ~/.config/niri/blaze-motion.kdl\n  print-binds"
+        "usage: blazectl <command>\n  save-clip [--long]\n  bookmark\n  status\n  ack-sync\n  events          stream game/clip events (JSON lines)\n  install-binds   write ~/.config/niri/blaze-motion.kdl\n  print-binds\n  gpus [--force]  show GPUs, working encoders and the automatic choice"
     );
     ExitCode::from(64)
 }
@@ -75,6 +75,7 @@ fn main() -> ExitCode {
             }
             Err(c) => c,
         },
+        ["gpus"] | ["gpus", "--force"] => gpus(args.len() == 2),
         ["print-binds"] | ["install-binds"] => {
             let cfg = match Config::load() {
                 Ok(c) => c,
@@ -109,4 +110,22 @@ fn main() -> ExitCode {
         }
         _ => usage(),
     }
+}
+
+fn gpus(force: bool) -> ExitCode {
+    use blaze_core::gpu::{self, SystemRunner};
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let root = gpu::sysfs_root();
+    let ctx = gpu::context(&root);
+    let cands = gpu::probe_all(&SystemRunner, gpu::enumerate(&root), &ctx, force);
+    let sel = gpu::select(&cands, &ctx, &cfg.gpu);
+    let out = serde_json::json!({ "context": ctx, "gpus": cands, "selection": sel });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    ExitCode::SUCCESS
 }

@@ -25,3 +25,14 @@ On exit it emits `game_exited {category}`; the UI refreshes Steam trends then ca
 ## Status
 Done: detection, session logic, hotkey binds, IPC, config. **Not yet implemented:** capture/replay buffer
 (`save-clip` returns an explicit error), UI shell (Tauri), audio, export.
+
+## GPU selection (auto, overridable)
+`blazectl gpus` enumerates GPUs from sysfs, test-encodes with ffmpeg (once; dGPU is skipped on battery so it is
+never woken), and prints the automatic choice. Policy: GPU that drives the display (zero-copy) > integrated on battery
+> discrete on AC; software only as last resort. Override in `config.toml`:
+```toml
+[gpu]
+mode = "manual"          # or "auto"
+device = "0000:01:00.0"  # PCI slot from `blazectl gpus`
+codec = "h264"           # auto | hevc | h264 | av1
+```

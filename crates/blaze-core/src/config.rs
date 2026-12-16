@@ -1,6 +1,7 @@
 //! Paths, config.toml and the Niri keybind file generator.
 
 use crate::detect::GameProfile;
+use crate::gpu::{GpuConfig, GpuMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -57,6 +58,7 @@ pub struct Config {
     pub extended_buffer_sec: u32,
     pub post_trigger_tail_sec: u32,
     pub hotkeys: Vec<Hotkey>,
+    pub gpu: GpuConfig,
     #[serde(rename = "games")]
     pub games: Vec<GameProfile>,
 }
@@ -72,6 +74,7 @@ impl Default for Config {
                 Hotkey { action: Action::SaveLongClip, combo: "SHIFT+F8".into() },
                 Hotkey { action: Action::AddBookmark, combo: "F10".into() },
             ],
+            gpu: GpuConfig::default(),
             games: Vec::new(),
         }
     }
@@ -102,6 +105,9 @@ impl Config {
         }
         if self.post_trigger_tail_sec > 15 {
             return Err("post_trigger_tail_sec must be 0..=15".into());
+        }
+        if self.gpu.mode == GpuMode::Manual && self.gpu.device.is_none() {
+            return Err("gpu.mode = \"manual\" requires gpu.device (PCI slot, see `blazectl gpus`)".into());
         }
         let mut seen = std::collections::HashSet::new();
         for h in &self.hotkeys {
@@ -222,6 +228,9 @@ app_ids = ["foo.exe"]
     #[test]
     fn invalid_values_rejected() {
         assert!(Config::parse("replay_buffer_sec = 1").is_err());
+        assert!(Config::parse("[gpu]\nmode = \"manual\"").is_err());
+        let ok = Config::parse("[gpu]\nmode = \"manual\"\ndevice = \"0000:01:00.0\"\ncodec = \"h264\"").unwrap();
+        assert_eq!(ok.gpu.device.as_deref(), Some("0000:01:00.0"));
         assert!(Config::parse("post_trigger_tail_sec = 99").is_err());
         assert!(Config::parse(
             "[[hotkeys]]\naction=\"save-clip\"\ncombo=\"f8\"\n[[hotkeys]]\naction=\"bookmark\"\ncombo=\"F8\""
