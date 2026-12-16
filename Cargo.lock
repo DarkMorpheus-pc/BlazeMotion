@@ -224,6 +224,7 @@ version = "0.1.0"
 dependencies = [
  "blaze-core",
  "ffmpeg-sys-next",
+ "libc",
  "pipewire",
 ]
 
@@ -231,6 +232,7 @@ dependencies = [
 name = "blaze-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "toml 0.8.23",

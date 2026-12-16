@@ -60,6 +60,7 @@ impl Session {
                 out.extend(self.attach(id, g, now));
             }
             (Some(_), None) => out.extend(self.detach(id, now)),
+            (Some(_), Some(g)) => self.refresh(g), // same game, e.g. title arrived late
             _ => {}
         }
         out
@@ -67,6 +68,23 @@ impl Session {
 
     pub fn window_closed(&mut self, id: u64, now: u64) -> Vec<Event> {
         self.detach(id, now)
+    }
+
+    /// Same game key reported again: adopt a better name (late window title)
+    /// and re-infer the category so the post-game sync targets the right one.
+    fn refresh(&mut self, game: GameInfo) {
+        let Some(a) = self.active.get_mut(&game.key) else { return };
+        if a.game.name == game.name {
+            return;
+        }
+        let old_name = std::mem::replace(&mut a.game, game).name;
+        let new = &a.game;
+        if let Some(p) = self.pending_sync.as_mut() {
+            if p.game == old_name {
+                p.game = new.name.clone();
+                p.category = category::infer(&new.name, &[]);
+            }
+        }
     }
 
     fn attach(&mut self, id: u64, game: GameInfo, now: u64) -> Vec<Event> {
@@ -169,6 +187,26 @@ mod tests {
         s.window_update(1, Some(g("a", "Dota 2")), 1);
         let ev = s.window_update(1, None, 7);
         assert!(matches!(ev[0], Event::GameExited { played_secs: 6, .. }));
+    }
+
+    #[test]
+    fn late_title_fixes_name_and_category() {
+        let mut s = Session::default();
+        // steam window opens before its title is known
+        s.window_update(1, Some(g("730", "Steam App 730")), 10);
+        assert_eq!(s.pending_sync.as_ref().unwrap().category, Category::OpenWorld);
+        // title arrives
+        assert!(s.window_update(1, Some(g("730", "Counter-Strike 2")), 11).is_empty());
+        assert_eq!(s.pending_sync.as_ref().unwrap().game, "Counter-Strike 2");
+        let ev = s.window_closed(1, 20);
+        match &ev[0] {
+            Event::GameExited { game, category, .. } => {
+                assert_eq!(game.name, "Counter-Strike 2");
+                assert_eq!(*category, Category::TacticalFps);
+            }
+            e => panic!("unexpected {e:?}"),
+        }
+        assert_eq!(s.pending_sync.as_ref().unwrap().category, Category::TacticalFps);
     }
 
     #[test]

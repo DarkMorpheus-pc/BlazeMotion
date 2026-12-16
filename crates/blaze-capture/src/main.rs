@@ -103,7 +103,7 @@ fn parse_args() -> Opts {
     let mut o = Opts {
         node: 0,
         secs: 0,
-        ring: PathBuf::from("/dev/shm/blaze-motion-ring"),
+        ring: blaze_core::config::default_ring_dir(),
         seg: 2,
         window: 30,
         encoder: "hevc_vaapi".into(),
@@ -150,6 +150,11 @@ fn fourcc_for(f: spa::param::video::VideoFormat) -> Option<u32> {
 
 fn main() -> Result<(), pw::Error> {
     let o = parse_args();
+    unsafe { libc::umask(0o077) }; // every segment file is created 0600
+    if let Err(e) = blaze_core::ring::ensure_private_dir(&o.ring) {
+        eprintln!("refusing to use ring dir: {e}");
+        std::process::exit(1);
+    }
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;

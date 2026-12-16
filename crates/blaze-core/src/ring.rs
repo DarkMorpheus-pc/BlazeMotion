@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +27,33 @@ pub struct Ring {
 }
 
 fn parse_seq(name: &str) -> Option<u64> {
-    name.strip_prefix("seg_")?.strip_suffix(".ts")?.parse().ok()
+    let digits = name.strip_prefix("seg_")?.strip_suffix(".ts")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None; // rejects "+5", "-1", " 5"
+    }
+    digits.parse().ok()
+}
+
+/// Create (or validate) the ring directory: owned by us, mode 0700, not a symlink.
+/// Screen footage must never be readable by other local users.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let md = fs::symlink_metadata(dir)?; // does not follow symlinks
+    let me = fs::metadata("/proc/self")?.uid();
+    if !md.is_dir() || md.uid() != me || md.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} must be a real directory owned by you with mode 0700", dir.display()),
+        ));
+    }
+    Ok(())
 }
 
 impl Ring {
@@ -40,6 +67,9 @@ impl Ring {
         let mut v: Vec<Segment> = rd
             .filter_map(|e| e.ok())
             .filter_map(|e| {
+                if !e.file_type().ok()?.is_file() {
+                    return None; // symlinks, dirs, sockets are never segments
+                }
                 let name = e.file_name().to_string_lossy().into_owned();
                 let seq = parse_seq(&name)?;
                 Some(Segment { seq, len: e.metadata().ok()?.len(), path: e.path() })
@@ -75,6 +105,19 @@ impl Ring {
         let keep = keep_secs.div_ceil(self.seg_secs) as usize + 1;
         let all = self.list();
         let mut removed = 0;
+        if let (Some(newest), Ok(rd)) = (all.last().map(|s| s.seq), fs::read_dir(&self.dir)) {
+            for e in rd.filter_map(|e| e.ok()) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stale = name
+                    .strip_suffix(".ts.part")
+                    .and_then(|n| n.strip_prefix("seg_"))
+                    .and_then(|d| d.parse::<u64>().ok())
+                    .is_some_and(|q| q <= newest);
+                if stale && fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
         if all.len() > keep {
             for s in &all[..all.len() - keep] {
                 if fs::remove_file(&s.path).is_ok() {
@@ -90,22 +133,41 @@ impl Ring {
     }
 }
 
-/// Byte-concatenate segments into one TS file. Fails if `segs` is empty.
+/// Byte-concatenate segments into one TS file (mode 0600, never follows symlinks).
+/// All inputs are opened first so a concurrent prune cannot remove one mid-save.
 pub fn concat(segs: &[Segment], out: &Path) -> io::Result<u64> {
     if segs.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "replay buffer is empty"));
     }
-    let tmp = out.with_extension("ts.part");
-    let mut w = io::BufWriter::new(fs::File::create(&tmp)?);
-    let mut total = 0;
+    let mut files = Vec::with_capacity(segs.len());
     for s in segs {
-        let mut f = fs::File::open(&s.path)?;
-        total += io::copy(&mut f, &mut w)?;
+        files.push(
+            fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&s.path)?,
+        );
     }
-    w.flush()?;
-    drop(w);
-    fs::rename(&tmp, out)?;
-    Ok(total)
+    let tmp = out.with_extension("ts.part");
+    let _ = fs::remove_file(&tmp); // a stale (or planted) part file must not be reused
+    let res = (|| {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        let mut w = io::BufWriter::new(f);
+        let mut total = 0;
+        for mut f in files {
+            total += io::copy(&mut f, &mut w)?;
+        }
+        w.flush()?;
+        drop(w);
+        fs::rename(&tmp, out)?;
+        Ok(total)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[cfg(test)]
@@ -170,6 +232,69 @@ mod tests {
         assert_eq!(concat(&r.list(), &out).unwrap(), 4);
         assert_eq!(fs::read_to_string(&out).unwrap(), "AABB");
         assert!(concat(&[], &d.join("none.ts")).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn private_dir_rules_and_symlink_segments_ignored() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("e");
+        let ring = d.join("ring");
+        ensure_private_dir(&ring).unwrap();
+        assert_eq!(fs::metadata(&ring).unwrap().permissions().mode() & 0o777, 0o700);
+        // loosened permissions are refused
+        fs::set_permissions(&ring, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_dir(&ring).is_err());
+        fs::set_permissions(&ring, fs::Permissions::from_mode(0o700)).unwrap();
+        // a symlinked dir is refused
+        let link = d.join("link");
+        symlink(&ring, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        // a symlink posing as a segment is ignored and never followed
+        fs::write(d.join("secret"), "TOP-SECRET").unwrap();
+        symlink(d.join("secret"), ring.join("seg_0000000009.ts")).unwrap();
+        seg(&ring, 10, "ok");
+        let r = Ring::new(&ring, 2);
+        assert_eq!(r.list().iter().map(|s| s.seq).collect::<Vec<_>>(), vec![10]);
+        // clips are 0600
+        let out = ring.join("clip.ts");
+        concat(&r.list(), &out).unwrap();
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejects_odd_sequence_names_and_prunes_stale_parts() {
+        assert_eq!(parse_seq("seg_0000000005.ts"), Some(5));
+        assert_eq!(parse_seq("seg_+5.ts"), None);
+        assert_eq!(parse_seq("seg_.ts"), None);
+        let d = tmp("f");
+        for i in 1..=4 {
+            seg(&d, i, "x");
+        }
+        fs::write(d.join("seg_0000000002.ts.part"), "x").unwrap(); // stale
+        fs::write(d.join("seg_0000000005.ts.part"), "x").unwrap(); // in progress
+        Ring::new(&d, 2).prune(100);
+        assert!(!d.join("seg_0000000002.ts.part").exists());
+        assert!(d.join("seg_0000000005.ts.part").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concat_cleans_part_on_error_and_ignores_planted_part_symlink() {
+        use std::os::unix::fs::symlink;
+        let d = tmp("g");
+        seg(&d, 1, "AA");
+        let victim = d.join("victim");
+        fs::write(&victim, "KEEP").unwrap();
+        symlink(&victim, d.join("clip.ts.part")).unwrap();
+        let r = Ring::new(&d, 2);
+        concat(&r.list(), &d.join("clip.ts")).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+        // vanished input -> error and no .part left behind
+        let bad = Segment { seq: 99, path: d.join("gone.ts"), len: 0 };
+        assert!(concat(&[bad], &d.join("x.ts")).is_err());
+        assert!(!d.join("x.ts.part").exists());
         let _ = fs::remove_dir_all(&d);
     }
 }

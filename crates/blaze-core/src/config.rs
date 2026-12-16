@@ -19,6 +19,16 @@ pub fn socket_path() -> PathBuf {
     base.join("blaze-motion.sock")
 }
 
+/// Per-user tmpfs ring (`$XDG_RUNTIME_DIR/blaze-motion/ring`); never a shared `/tmp`.
+pub fn default_ring_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir())
+        .join("blaze-motion")
+        .join("ring")
+}
+
 fn env_dir(var: &str, home_rel: &str) -> PathBuf {
     if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
         return PathBuf::from(v);
@@ -197,6 +207,13 @@ mod tests {
         assert!(normalize_combo("hyper+f8").is_err());
         assert!(normalize_combo("shift+").is_err());
         assert!(normalize_combo("ctrl+ctrl+x").is_err());
+    }
+
+    #[test]
+    fn kdl_injection_attempts_are_rejected() {
+        for bad in ["F8; spawn \"sh\"", "F8\"", "F8}", "F8\nF9", "ctrl+f8 }", "a b", "F8//x", "ctrl+f\\8"] {
+            assert!(normalize_combo(bad).is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]

@@ -351,7 +351,7 @@ impl Pipeline {
 
     unsafe fn roll_segment(&mut self, pkt_pts_us: i64) -> Result<(), String> {
         self.close_segment();
-        let _ = std::fs::create_dir_all(&self.seg.ring.dir);
+        blaze_core::ring::ensure_private_dir(&self.seg.ring.dir).map_err(|e| e.to_string())?;
         self.seg.done = self.seg.ring.dir.join(format!("seg_{:010}.ts", self.seg.seq));
         self.seg.part = self.seg.ring.dir.join(format!("seg_{:010}.ts.part", self.seg.seq));
         let path = CString::new(self.seg.part.to_string_lossy().as_bytes()).unwrap();
