@@ -1,0 +1,9 @@
+[package]
+name = "blaze-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blaze-core = { path = "../blaze-core" }
+pipewire = "0.9"

@@ -207,7 +207,10 @@ fn main() {
         match screencast::ScreenCast::start(conn) {
             Ok(sc) => {
                 println!("screencast ok: connector={conn} pipewire_node={}", sc.node_id);
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let hold: u64 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                std::thread::sleep(std::time::Duration::from_millis(500 + hold * 1000));
                 return;
             }
             Err(e) => {
