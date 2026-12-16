@@ -6,7 +6,7 @@ use blaze_core::config::{self, Config};
 use blaze_core::detect::{self, GameInfo, LinuxProc, WindowInfo};
 use blaze_core::protocol::{Request, Response, Status};
 use blaze_core::session::{Event, PendingSync, Session};
-use capture::{CaptureBackend, Unavailable};
+use capture::Recorder;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,7 +19,7 @@ struct Shared {
     cfg: Config,
     session: Session,
     subs: Vec<Sender<String>>,
-    backend: Box<dyn CaptureBackend>,
+    rec: Recorder,
     /// window id -> (app_id, had_title) of the last detection, to skip rework
     seen: HashMap<u64, (Option<String>, bool)>,
 }
@@ -68,10 +68,29 @@ fn handle_window(state: &State, w: WindowInfo) {
     sh.seen.insert(w.id, sig);
     let detected = detect::detect(&w, &sh.cfg.games, &LinuxProc);
     let evs = sh.session.window_update(w.id, detected, now());
-    finish(&mut sh, evs);
+    finish(&mut sh, state, evs);
 }
 
-fn finish(sh: &mut Shared, evs: Vec<Event>) {
+fn apply_policy(sh: &mut Shared, state: &State) {
+    let wanted = blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand);
+    let st = state.clone();
+    let cfg = sh.cfg.clone();
+    sh.rec.want(wanted, &cfg, move |gen, ok| on_helper_exit(&st, gen, ok));
+}
+
+fn on_helper_exit(state: &State, gen: u64, ok: bool) {
+    let delay = state.lock().unwrap().rec.handle_exit(gen, ok);
+    if let Some(d) = delay {
+        let st = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            let mut sh = st.lock().unwrap();
+            apply_policy(&mut sh, &st);
+        });
+    }
+}
+
+fn finish(sh: &mut Shared, state: &State, evs: Vec<Event>) {
     if evs.is_empty() {
         return;
     }
@@ -90,6 +109,7 @@ fn finish(sh: &mut Shared, evs: Vec<Event>) {
     }
     persist_pending(&sh.session.pending_sync);
     broadcast(sh, &evs);
+    apply_policy(sh, state);
 }
 
 fn status(sh: &Shared) -> Status {
@@ -101,43 +121,55 @@ fn status(sh: &Shared) -> Status {
         current_game: cur,
         current_category: cat,
         pending_sync: sh.session.pending_sync.clone(),
-        capture_backend: sh.backend.name().into(),
+        capture_backend: sh.rec.state_name(),
         buffer_mode: sh.cfg.buffer_mode,
         buffer_wanted: blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand),
     }
 }
 
+fn save_clip(state: &State, long: bool) -> Response {
+    // Plan under the lock, do the slow I/O without it.
+    let plan = {
+        let mut sh = state.lock().unwrap();
+        let game = sh.session.current_game().map(|g| g.name.clone());
+        let cfg = sh.cfg.clone();
+        sh.rec.plan_save(&cfg, long, game.as_deref())
+    };
+    let plan = match plan {
+        Ok(p) => p,
+        Err(e) => return Response::err(e),
+    };
+    match capture::execute_save(plan) {
+        Ok(c) => {
+            let mut sh = state.lock().unwrap();
+            eprintln!("clip saved: {} ({}s)", c.path, c.duration_secs);
+            broadcast(&mut sh, &[Event::ClipSaved { path: c.path.clone(), duration_secs: c.duration_secs }]);
+            Response::data(serde_json::json!({ "path": c.path, "duration_secs": c.duration_secs }))
+        }
+        Err(e) => Response::err(e),
+    }
+}
+
 fn handle_request(state: &State, req: Request) -> Response {
+    if let Request::SaveClip { long } = req {
+        return save_clip(state, long);
+    }
     let mut sh = state.lock().unwrap();
     match req {
         Request::Ping => Response::ok(),
         Request::Status => Response::data(serde_json::to_value(status(&sh)).unwrap()),
-        Request::SaveClip { long } => {
-            let secs = if long { sh.cfg.extended_buffer_sec } else { sh.cfg.replay_buffer_sec }
-                + sh.cfg.post_trigger_tail_sec;
-            let game = sh.session.current_game().cloned();
-            match sh.backend.save_clip(secs, game.as_ref()) {
-                Ok(c) => {
-                    let ev = Event::ClipSaved { path: c.path, duration_secs: c.duration_secs };
-                    broadcast(&mut sh, &[ev]);
-                    Response::ok()
-                }
-                Err(e) => Response::err(e),
-            }
-        }
-        Request::Bookmark => {
-            let game = sh.session.current_game().cloned();
-            match sh.backend.add_bookmark(game.as_ref()) {
-                Ok(()) => Response::ok(),
-                Err(e) => Response::err(e),
-            }
-        }
+        Request::SaveClip { .. } => unreachable!("handled above"),
+        Request::Bookmark => match sh.rec.add_bookmark() {
+            Ok(()) => Response::ok(),
+            Err(e) => Response::err(e),
+        },
         Request::Buffer { on } => {
             if sh.cfg.buffer_mode != blaze_core::buffer::BufferMode::OnDemand {
                 return Response::err("buffer on/off only applies when buffer_mode = \"on-demand\"");
             }
             sh.on_demand = on;
             eprintln!("buffer {}", if on { "on" } else { "off" });
+            apply_policy(&mut sh, state);
             Response::ok()
         }
         Request::AckSync => {
@@ -237,14 +269,22 @@ fn main() {
     let mut session = Session::default();
     session.pending_sync = load_pending();
 
+    let cfg_for_rec = cfg.clone();
     let state: State = Arc::new(Mutex::new(Shared {
         on_demand: false,
         cfg,
         session,
         subs: Vec::new(),
-        backend: Box::new(Unavailable),
+        rec: Recorder::new(&cfg_for_rec),
         seen: HashMap::new(),
     }));
+    {
+        // Probe GPUs / start the buffer before accepting clients (never mid-game).
+        let mut sh = state.lock().unwrap();
+        let cfg = sh.cfg.clone();
+        sh.rec.probe(&cfg);
+        apply_policy(&mut sh, &state);
+    }
     eprintln!("blaze-motiond {} listening on {}", env!("CARGO_PKG_VERSION"), config::socket_path().display());
 
     let niri_state = state.clone();
@@ -264,7 +304,7 @@ fn main() {
                         let mut sh = niri_state.lock().unwrap();
                         sh.seen.remove(&id);
                         let evs = sh.session.window_closed(id, now());
-                        finish(&mut sh, evs);
+                        finish(&mut sh, &niri_state, evs);
                     }
                 },
                 || {
@@ -274,7 +314,7 @@ fn main() {
                     sh.seen.clear();
                     for id in ids {
                         let evs = sh.session.window_closed(id, now());
-                        finish(&mut sh, evs);
+                        finish(&mut sh, &niri_state, evs);
                     }
                 },
             )

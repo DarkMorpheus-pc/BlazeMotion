@@ -29,6 +29,14 @@ pub fn default_ring_dir() -> PathBuf {
         .join("ring")
 }
 
+pub fn default_clips_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join("Videos")
+        .join("BlazeMotion")
+}
+
 fn env_dir(var: &str, home_rel: &str) -> PathBuf {
     if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
         return PathBuf::from(v);
@@ -68,6 +76,10 @@ pub struct Config {
     pub replay_buffer_sec: u32,
     pub extended_buffer_sec: u32,
     pub post_trigger_tail_sec: u32,
+    pub bitrate_kbps: u32,
+    pub fps: u32,
+    /// Where saved clips go (default `~/Videos/BlazeMotion`).
+    pub clips_dir: Option<String>,
     pub hotkeys: Vec<Hotkey>,
     pub gpu: GpuConfig,
     pub buffer_mode: BufferMode,
@@ -81,6 +93,9 @@ impl Default for Config {
             replay_buffer_sec: 30,
             extended_buffer_sec: 120,
             post_trigger_tail_sec: 0,
+            bitrate_kbps: 20_000,
+            fps: 60,
+            clips_dir: None,
             hotkeys: vec![
                 Hotkey { action: Action::SaveClip, combo: "F8".into() },
                 Hotkey { action: Action::SaveLongClip, combo: "SHIFT+F8".into() },
@@ -118,6 +133,17 @@ impl Config {
         }
         if self.post_trigger_tail_sec > 15 {
             return Err("post_trigger_tail_sec must be 0..=15".into());
+        }
+        if !(1_000..=200_000).contains(&self.bitrate_kbps) {
+            return Err("bitrate_kbps must be 1000..=200000".into());
+        }
+        if !(15..=240).contains(&self.fps) {
+            return Err("fps must be 15..=240".into());
+        }
+        for g in &self.games {
+            if g.name.trim().is_empty() || (g.app_ids.is_empty() && g.steam_app_id.is_none()) {
+                return Err(format!("[[games]] '{}' needs a name and an app_ids or steam_app_id", g.name));
+            }
         }
         if self.gpu.mode == GpuMode::Manual && self.gpu.device.is_none() {
             return Err("gpu.mode = \"manual\" requires gpu.device (PCI slot, see `blazectl gpus`)".into());
@@ -250,6 +276,9 @@ app_ids = ["foo.exe"]
     #[test]
     fn invalid_values_rejected() {
         assert!(Config::parse("replay_buffer_sec = 1").is_err());
+        assert!(Config::parse("bitrate_kbps = 5").is_err());
+        assert!(Config::parse("fps = 500").is_err());
+        assert!(Config::parse("[[games]]\nname = \"x\"").is_err());
         assert!(Config::parse("[gpu]\nmode = \"manual\"").is_err());
         let ok = Config::parse("[gpu]\nmode = \"manual\"\ndevice = \"0000:01:00.0\"\ncodec = \"h264\"").unwrap();
         assert_eq!(ok.gpu.device.as_deref(), Some("0000:01:00.0"));

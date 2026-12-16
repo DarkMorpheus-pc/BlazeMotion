@@ -243,6 +243,7 @@ name = "blaze-motiond"
 version = "0.1.0"
 dependencies = [
  "blaze-core",
+ "libc",
  "serde",
  "serde_json",
  "zbus",

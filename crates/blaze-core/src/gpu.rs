@@ -186,6 +186,27 @@ pub fn enumerate(root: &Path) -> Vec<Gpu> {
     gpus
 }
 
+/// `(gpu_id, connector)` for every connected output, e.g. `("0000:00:02.0", "eDP-1")`.
+/// Niri output names are the DRM connector names.
+pub fn connected_connectors(root: &Path) -> Vec<(String, String)> {
+    let drm = root.join("class/drm");
+    let Ok(rd) = fs::read_dir(&drm) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    for n in names {
+        let Some((card, conn)) = n.split_once('-') else { continue };
+        if !card.starts_with("card") || read_trim(&drm.join(&n).join("status")).as_deref() != Some("connected") {
+            continue;
+        }
+        let Ok(real) = fs::canonicalize(drm.join(card).join("device")) else { continue };
+        if let Some(id) = real.file_name() {
+            out.push((id.to_string_lossy().into_owned(), conn.to_string()));
+        }
+    }
+    out
+}
+
 /// Laptop detection: DMI chassis type (8,9,10,11,14,30,31,32) or a battery.
 pub fn is_laptop(root: &Path) -> bool {
     let chassis = read_trim(&root.join("class/dmi/id/chassis_type")).and_then(|s| s.parse::<u32>().ok());
@@ -647,6 +668,7 @@ mod tests {
         w("class/power_supply/AC/online", "0\n");
 
         let g = enumerate(&root);
+        assert_eq!(connected_connectors(&root), vec![("0000:00:02.0".to_string(), "eDP-1".to_string())]);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].id, "0000:00:02.0");
         assert_eq!(g[0].kind, GpuKind::Integrated);

@@ -9,3 +9,4 @@ blaze-core = { path = "../blaze-core" }
 serde.workspace = true
 serde_json.workspace = true
 zbus = { version = "5", default-features = true }
+libc = "0.2"

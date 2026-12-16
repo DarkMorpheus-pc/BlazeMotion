@@ -8,7 +8,7 @@ use encoder::{Config, Pipeline};
 use pipewire as pw;
 use pw::{properties::properties, spa};
 use spa::pod::{Object, Pod, Property, PropertyFlags, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -97,6 +97,7 @@ struct Opts {
     render: String,
     bitrate_kbps: i64,
     fps: u32,
+    exit_on_stdin_eof: bool,
 }
 
 fn parse_args() -> Opts {
@@ -110,6 +111,7 @@ fn parse_args() -> Opts {
         render: "/dev/dri/renderD128".into(),
         bitrate_kbps: 20_000,
         fps: 60,
+        exit_on_stdin_eof: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -124,6 +126,7 @@ fn parse_args() -> Opts {
             "--render" => o.render = val(),
             "--bitrate-kbps" => o.bitrate_kbps = val().parse().unwrap_or(20_000),
             "--fps" => o.fps = val().parse().unwrap_or(60),
+            "--exit-on-stdin-eof" => o.exit_on_stdin_eof = true,
             other => eprintln!("ignoring unknown argument {other}"),
         }
     }
@@ -155,6 +158,13 @@ fn main() -> Result<(), pw::Error> {
         eprintln!("refusing to use ring dir: {e}");
         std::process::exit(1);
     }
+    if o.exit_on_stdin_eof {
+        // Supervisor died => stdin closes => shut down cleanly through the normal SIGTERM path.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        });
+    }
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -174,12 +184,30 @@ fn main() -> Result<(), pw::Error> {
     let failed = Rc::new(RefCell::new(None::<String>));
     let ring = Ring::new(o.ring.clone(), o.seg);
     let (p_param, p_proc, f_param, f_proc) = (pipeline.clone(), pipeline.clone(), failed.clone(), failed.clone());
-    let ml_fail = mainloop.clone();
+    let streaming = Rc::new(Cell::new(false));
+    let (st_cb, f_state) = (streaming.clone(), failed.clone());
     let (enc_name, render, bitrate, window, fps) = (o.encoder.clone(), o.render.clone(), o.bitrate_kbps, o.window, o.fps as i32);
 
     let _listener = stream
         .add_local_listener_with_user_data(spa::param::video::VideoInfoRaw::default())
-        .state_changed(|_, _, old, new| eprintln!("pw state: {old:?} -> {new:?}"))
+        .state_changed(move |_, _, old, new| {
+            eprintln!("pw state: {old:?} -> {new:?}");
+            use pw::stream::StreamState as S;
+            match new {
+                S::Streaming => st_cb.set(true),
+                S::Error(e) => {
+                    st_cb.set(false);
+                    *f_state.borrow_mut() = Some(format!("stream error: {e}"));
+                }
+                // the source went away after we had frames (output unplugged, compositor restart)
+                S::Unconnected if st_cb.get() => {
+                    st_cb.set(false);
+                    *f_state.borrow_mut() = Some("stream closed by compositor".into());
+                }
+                S::Paused => st_cb.set(false),
+                _ => {}
+            }
+        })
         .param_changed(move |stream, info, id, param| {
             let Some(param) = param else { return };
             if id != spa::param::ParamType::Format.as_raw() || info.parse(param).is_err() {
@@ -238,7 +266,7 @@ fn main() -> Result<(), pw::Error> {
     )?;
 
     // 250 ms tick: heartbeat for static screens, error check, optional deadline.
-    let (p_tick, f_tick) = (pipeline.clone(), failed.clone());
+    let (p_tick, f_tick, st_tick) = (pipeline.clone(), failed.clone(), streaming.clone());
     let ml = mainloop.clone();
     let tick = mainloop.loop_().add_timer(move |_| {
         if let Some(e) = f_tick.borrow().as_ref() {
@@ -246,7 +274,10 @@ fn main() -> Result<(), pw::Error> {
             ml.quit();
             return;
         }
-        if let Some(p) = p_tick.borrow_mut().as_mut() {
+        // never re-encode a stale frame once the stream stalled or closed
+        if !st_tick.get() {
+            // fallthrough to deadline check only
+        } else if let Some(p) = p_tick.borrow_mut().as_mut() {
             let now = start.elapsed().as_micros() as i64;
             if let Err(e) = p.heartbeat(now, 250_000) {
                 *f_tick.borrow_mut() = Some(e);
@@ -257,7 +288,13 @@ fn main() -> Result<(), pw::Error> {
         }
     });
     tick.update_timer(Some(Duration::from_millis(250)), Some(Duration::from_millis(250))).into_result().ok();
-    let _ = &ml_fail;
+    let _sig: Vec<_> = [pw::loop_::Signal::SIGTERM, pw::loop_::Signal::SIGINT]
+        .into_iter()
+        .map(|sig| {
+            let ml = mainloop.clone();
+            mainloop.loop_().add_signal_local(sig, move || ml.quit())
+        })
+        .collect();
     mainloop.run();
 
     // finalize
@@ -281,5 +318,6 @@ fn main() -> Result<(), pw::Error> {
             c.bytes_out as f64 * 8.0 / 1000.0 / secs
         );
     }
-    std::process::exit(code);
+    // distinct exit code lets the daemon restart us when the source vanished
+    std::process::exit(if code != 0 { 2 } else { 0 });
 }
