@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Shared {
+    on_demand: bool,
     cfg: Config,
     session: Session,
     subs: Vec<Sender<String>>,
@@ -100,6 +101,8 @@ fn status(sh: &Shared) -> Status {
         current_category: cat,
         pending_sync: sh.session.pending_sync.clone(),
         capture_backend: sh.backend.name().into(),
+        buffer_mode: sh.cfg.buffer_mode,
+        buffer_wanted: blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand),
     }
 }
 
@@ -127,6 +130,14 @@ fn handle_request(state: &State, req: Request) -> Response {
                 Ok(()) => Response::ok(),
                 Err(e) => Response::err(e),
             }
+        }
+        Request::Buffer { on } => {
+            if sh.cfg.buffer_mode != blaze_core::buffer::BufferMode::OnDemand {
+                return Response::err("buffer on/off only applies when buffer_mode = \"on-demand\"");
+            }
+            sh.on_demand = on;
+            eprintln!("buffer {}", if on { "on" } else { "off" });
+            Response::ok()
         }
         Request::AckSync => {
             if sh.session.ack_sync() {
@@ -207,6 +218,7 @@ fn main() {
     session.pending_sync = load_pending();
 
     let state: State = Arc::new(Mutex::new(Shared {
+        on_demand: false,
         cfg,
         session,
         subs: Vec::new(),

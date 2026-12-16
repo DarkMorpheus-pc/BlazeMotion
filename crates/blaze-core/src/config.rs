@@ -1,6 +1,7 @@
 //! Paths, config.toml and the Niri keybind file generator.
 
 use crate::detect::GameProfile;
+use crate::buffer::BufferMode;
 use crate::gpu::{GpuConfig, GpuMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -59,6 +60,7 @@ pub struct Config {
     pub post_trigger_tail_sec: u32,
     pub hotkeys: Vec<Hotkey>,
     pub gpu: GpuConfig,
+    pub buffer_mode: BufferMode,
     #[serde(rename = "games")]
     pub games: Vec<GameProfile>,
 }
@@ -75,6 +77,7 @@ impl Default for Config {
                 Hotkey { action: Action::AddBookmark, combo: "F10".into() },
             ],
             gpu: GpuConfig::default(),
+            buffer_mode: BufferMode::default(),
             games: Vec::new(),
         }
     }
@@ -221,6 +224,8 @@ app_ids = ["foo.exe"]
         )
         .unwrap();
         assert_eq!(c.replay_buffer_sec, 60);
+        assert_eq!(c.buffer_mode, BufferMode::Always);
+        assert_eq!(Config::parse("buffer_mode = \"in-game\"").unwrap().buffer_mode, BufferMode::InGame);
         assert_eq!(c.hotkeys.len(), 1);
         assert_eq!(c.games[0].name, "Foo");
     }

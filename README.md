@@ -36,3 +36,14 @@ mode = "manual"          # or "auto"
 device = "0000:01:00.0"  # PCI slot from `blazectl gpus`
 codec = "h264"           # auto | hevc | h264 | av1
 ```
+
+## Replay buffer modes
+`buffer_mode = "always" | "in-game" | "on-demand"` in config.toml. `status` reports `buffer_wanted`; in `on-demand`
+mode use `blazectl buffer on|off`.
+
+## Capture spike findings (Niri 26.04)
+- Niri exposes `org.gnome.Mutter.ScreenCast` on the session bus: sessions start **without a consent dialog**
+  (`spikes/screencast_spike.py` got a PipeWire node). The daemon will use it directly via zbus; no portal/restore token.
+- The stream is **DMA-BUF only**: `pipewiresrc ! video/x-raw` (SHM) fails with "no more input formats".
+- Generic GL download path (`glupload ! glcolorconvert ! gldownload`) negotiated but delivered no frames and used
+  ~355 MB RSS: rejected. Intended path is VA (`vapostproc ! vah265enc`) which needs the freeworld GStreamer VA plugin.

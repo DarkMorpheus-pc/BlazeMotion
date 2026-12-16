@@ -11,6 +11,8 @@ pub enum Request {
     Status,
     SaveClip { #[serde(default)] long: bool },
     Bookmark,
+    /// OnDemand mode: start/stop the replay buffer.
+    Buffer { on: bool },
     /// Trends refresh finished; clears the pending post-game sync.
     AckSync,
     /// Keep the connection open and stream `Event`s.
@@ -38,6 +40,9 @@ pub struct Status {
     pub current_category: Option<Category>,
     pub pending_sync: Option<PendingSync>,
     pub capture_backend: String,
+    pub buffer_mode: crate::buffer::BufferMode,
+    /// What policy wants right now (the backend follows this).
+    pub buffer_wanted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

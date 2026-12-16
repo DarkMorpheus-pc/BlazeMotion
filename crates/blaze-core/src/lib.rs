@@ -4,3 +4,4 @@ pub mod detect;
 pub mod protocol;
 pub mod session;
 pub mod gpu;
+pub mod buffer;

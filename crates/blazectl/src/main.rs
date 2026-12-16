@@ -11,7 +11,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: blazectl <command>\n  save-clip [--long]\n  bookmark\n  status\n  ack-sync\n  events          stream game/clip events (JSON lines)\n  install-binds   write ~/.config/niri/blaze-motion.kdl\n  print-binds\n  gpus [--force]  show GPUs, working encoders and the automatic choice"
+        "usage: blazectl <command>\n  save-clip [--long]\n  bookmark\n  buffer on|off   (buffer_mode = on-demand)\n  status\n  ack-sync\n  events          stream game/clip events (JSON lines)\n  install-binds   write ~/.config/niri/blaze-motion.kdl\n  print-binds\n  gpus [--force]  show GPUs, working encoders and the automatic choice"
     );
     ExitCode::from(64)
 }
@@ -60,6 +60,8 @@ fn main() -> ExitCode {
         ["save-clip"] => simple(Request::SaveClip { long: false }),
         ["save-clip", "--long"] => simple(Request::SaveClip { long: true }),
         ["bookmark"] => simple(Request::Bookmark),
+        ["buffer", "on"] => simple(Request::Buffer { on: true }),
+        ["buffer", "off"] => simple(Request::Buffer { on: false }),
         ["status"] => simple(Request::Status),
         ["ack-sync"] => simple(Request::AckSync),
         ["events"] => match call(&Request::Subscribe) {
