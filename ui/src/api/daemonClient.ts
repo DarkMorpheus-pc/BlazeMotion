@@ -186,6 +186,38 @@ export type DaemonEvent =
   | { type: 'config_updated' }
   | { type: 'export_finished'; id: string; output_path: string; size_bytes: number };
 
+interface TauriGlobal {
+  core: {
+    invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+  event: {
+    listen: <T>(
+      event: string,
+      handler: (event: { payload: T }) => void
+    ) => Promise<() => void>;
+  };
+}
+
+function getTauri(): TauriGlobal | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __TAURI__?: TauriGlobal };
+  return w.__TAURI__?.core?.invoke ? w.__TAURI__ : null;
+}
+
+export function isTauriRuntime(): boolean {
+  return getTauri() !== null;
+}
+
+export function mediaUrlForClip(id: string): string {
+  const safe = encodeURIComponent(id);
+  return isTauriRuntime() ? `blazemedia://localhost/media/${safe}` : `/api/media/${safe}`;
+}
+
+export function thumbUrlForClip(id: string): string {
+  const safe = encodeURIComponent(id);
+  return isTauriRuntime() ? `blazemedia://localhost/thumb/${safe}` : `/api/thumb/${safe}`;
+}
+
 export class DaemonOfflineError extends Error {
   constructor(message = 'blaze-motiond arka plan servisi çalışmıyor') {
     super(message);
@@ -194,6 +226,28 @@ export class DaemonOfflineError extends Error {
 }
 
 async function rpc<T>(payload: Record<string, unknown>): Promise<T> {
+  const tauri = getTauri();
+  if (tauri) {
+    const json = (await tauri.core.invoke<{
+      status?: string;
+      data?: T;
+      message?: string;
+      daemonOffline?: boolean;
+    }>('daemon_rpc', { payload })) as {
+      status?: string;
+      data?: T;
+      message?: string;
+      daemonOffline?: boolean;
+    };
+    if (json.daemonOffline) {
+      throw new DaemonOfflineError(json.message);
+    }
+    if (json.status !== 'ok') {
+      throw new Error(json.message || 'Daemon hatası');
+    }
+    return json.data as T;
+  }
+
   const res = await fetch('/api/daemon/rpc', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -236,10 +290,94 @@ export const daemonClient = {
   exportClip: (id: string, preset: ExportPreset['id']) =>
     rpc<DaemonExportResult>({ cmd: 'export_clip', id, preset }),
 
+  fetchSteamFeed: async <T,>(
+    mode: 'personalized' | 'global',
+    category: string,
+    basedOnGame: string,
+    forceRefresh: boolean
+  ): Promise<T> => {
+    const tauri = getTauri();
+    if (tauri) {
+      if (mode === 'personalized') {
+        return tauri.core.invoke<T>('steam_recommendations', {
+          category,
+          basedOn: basedOnGame,
+          refresh: forceRefresh,
+        });
+      }
+      return tauri.core.invoke<T>('steam_trending', { refresh: forceRefresh });
+    }
+    const endpoint =
+      mode === 'personalized'
+        ? `/api/steam/recommendations?category=${encodeURIComponent(
+            category
+          )}&basedOn=${encodeURIComponent(basedOnGame)}${
+            forceRefresh ? '&refresh=1' : ''
+          }`
+        : forceRefresh
+        ? '/api/steam/trending?refresh=1'
+        : '/api/steam/trending';
+    const res = await fetch(endpoint, { headers: { Accept: 'application/json' } });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as {
+        offline?: boolean;
+        error?: string;
+      } | null;
+      const err = new Error(
+        errBody?.error || 'Steam mağaza verisi alınamadı'
+      ) as Error & { offline?: boolean };
+      err.offline = res.status === 503 || Boolean(errBody?.offline);
+      throw err;
+    }
+    return (await res.json()) as T;
+  },
+
+  fetchSteamGameDetails: async <T,>(appId: number): Promise<T | null> => {
+    const tauri = getTauri();
+    if (tauri) {
+      try {
+        return await tauri.core.invoke<T>('steam_game_details', { appId });
+      } catch {
+        return null;
+      }
+    }
+    const res = await fetch(`/api/steam/game/${appId}`);
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  },
+
   subscribeEvents: (
     onEvent: (ev: DaemonEvent) => void,
     onConnectionChange: (online: boolean) => void
   ): (() => void) => {
+    const tauri = getTauri();
+    if (tauri && tauri.event?.listen) {
+      let disposed = false;
+      const unlisteners: Array<() => void> = [];
+      tauri.event
+        .listen<DaemonEvent>('daemon-event', (e) => {
+          if (!disposed) onEvent(e.payload);
+        })
+        .then((u) => {
+          if (disposed) u();
+          else unlisteners.push(u);
+        })
+        .catch(() => {});
+      tauri.event
+        .listen<boolean>('daemon-status', (e) => {
+          if (!disposed) onConnectionChange(Boolean(e.payload));
+        })
+        .then((u) => {
+          if (disposed) u();
+          else unlisteners.push(u);
+        })
+        .catch(() => {});
+      return () => {
+        disposed = true;
+        unlisteners.forEach((u) => u());
+      };
+    }
+
     let closed = false;
     let es: EventSource | null = null;
     let reconnectTimer: number | null = null;
@@ -324,8 +462,8 @@ export function daemonClipToUi(c: DaemonClipRecord): GameClip {
     title: c.title,
     game: c.game,
     processName: c.encoder,
-    thumbnailUrl: c.thumbnail_path ? `/api/thumb/${c.id}` : '',
-    videoBlobUrl: `/api/media/${c.id}`,
+    thumbnailUrl: c.thumbnail_path ? thumbUrlForClip(c.id) : '',
+    videoBlobUrl: mediaUrlForClip(c.id),
     durationSec,
     trimStartSec: Math.min(durationSec, Math.max(0, c.trim_start_sec)),
     trimEndSec:

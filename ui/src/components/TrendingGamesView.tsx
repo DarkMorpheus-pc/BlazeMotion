@@ -11,6 +11,7 @@ import {
   Square,
   WifiOff,
 } from 'lucide-react';
+import { daemonClient } from '../api/daemonClient';
 import {
   AutoCaptureProfile,
   DetectedPlayedGame,
@@ -108,41 +109,9 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
       setErrorMessage(null);
 
       try {
-        const endpoint =
-          mode === 'personalized'
-            ? `/api/steam/recommendations?category=${encodeURIComponent(
-                category
-              )}&basedOn=${encodeURIComponent(basedOnGame)}${
-                forceRefresh ? '&refresh=1' : ''
-              }`
-            : forceRefresh
-            ? '/api/steam/trending?refresh=1'
-            : '/api/steam/trending';
-
-        const res = await fetch(endpoint, {
-          headers: { Accept: 'application/json' },
-        });
-
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => null)) as {
-            offline?: boolean;
-            error?: string;
-          } | null;
-          if (res.status === 503 || errBody?.offline) {
-            setIsOffline(true);
-          } else {
-            setErrorMessage(
-              errBody?.error ?? 'Steam mağaza verileri şu an alınamadı'
-            );
-          }
-          setLoading(false);
-          setRefreshing(false);
-          return;
-        }
-
-        const payload = (await res.json()) as
-          | SteamRecommendationResponse
-          | SteamTrendingResponse;
+        const payload = await daemonClient.fetchSteamFeed<
+          SteamRecommendationResponse | SteamTrendingResponse
+        >(mode, category, basedOnGame, forceRefresh);
 
         hasLoadedInitialRef.current = true;
         setIsOffline(false);
@@ -156,8 +125,13 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
         if ((payload.featured ?? []).length > 0) {
           setSelectedAppId(payload.featured[0].appId);
         }
-      } catch {
-        setIsOffline(true);
+      } catch (err) {
+        const typed = err as Error & { offline?: boolean };
+        if (typed?.offline === false && typed.message) {
+          setErrorMessage(typed.message);
+        } else {
+          setIsOffline(true);
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -245,16 +219,14 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch(`/api/steam/game/${selectedGame.appId}`);
-        if (!res.ok || cancelled) return;
-        const details = (await res.json()) as {
+        const details = await daemonClient.fetchSteamGameDetails<{
           appId: number;
           screenshots?: string[];
           shortDescription?: string;
           genres?: string[];
           linuxNative?: boolean;
-        };
-        if (cancelled) return;
+        }>(selectedGame.appId);
+        if (!details || cancelled) return;
 
         const patchItem = (item: SteamGameItem): SteamGameItem => {
           if (item.appId !== details.appId) return item;

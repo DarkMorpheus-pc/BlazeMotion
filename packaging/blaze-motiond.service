@@ -1,0 +1,14 @@
+[Unit]
+Description=Blaze Motion Replay Buffer Daemon — Capture the moment with Blaze!
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/blaze-motiond
+Restart=on-failure
+RestartSec=2
+Nice=5
+
+[Install]
+WantedBy=graphical-session.target

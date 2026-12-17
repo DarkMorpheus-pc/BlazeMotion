@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Blaze Motion
+GenericName=Game Clip Recorder
+Comment=Capture the moment with Blaze!
+Exec=blaze-motion
+Icon=blaze-motion
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=clip;replay;recorder;gaming;wayland;pipewire;blaze;
+StartupNotify=true
+StartupWMClass=blaze-motion
