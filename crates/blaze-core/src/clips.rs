@@ -12,7 +12,12 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub const DEFAULT_FOLDER: &str = "Genel kayıtlar";
 
@@ -157,19 +162,28 @@ fn find_video_path(clips_dir: &Path, id: &str) -> Option<PathBuf> {
 
 fn read_sidecar(clips_dir: &Path, id: &str) -> ClipSidecar {
     let p = clips_dir.join(format!("{id}.json"));
-    fs::read(&p)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<ClipSidecar>(&b).ok())
-        .unwrap_or_default()
+    let Ok(mut f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&p)
+    else {
+        return ClipSidecar::default();
+    };
+    let mut buf = Vec::new();
+    use std::io::Read;
+    if f.read_to_end(&mut buf).is_err() {
+        return ClipSidecar::default();
+    }
+    serde_json::from_slice::<ClipSidecar>(&buf).unwrap_or_default()
 }
 
-/// Atomic 0600 JSON write (never follows symlinks).
+/// Atomic 0600 JSON write (never follows symlinks, unique temp file per thread/call).
 pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let res = (|| {
@@ -302,6 +316,7 @@ pub fn list_clips(clips_dir: &Path) -> Vec<ClipRecord> {
 /// Apply metadata edits to `<id>.json` and return the updated `ClipRecord`.
 pub fn update_clip(clips_dir: &Path, id: &str, patch: ClipPatch) -> Result<ClipRecord, String> {
     validate_clip_id(id)?;
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let video = find_video_path(clips_dir, id).ok_or_else(|| format!("clip '{id}' not found"))?;
     let mut sc = read_sidecar(clips_dir, id);
 
@@ -432,6 +447,7 @@ pub fn load_folders() -> Vec<String> {
 
 pub fn create_folder(raw: &str) -> Result<Vec<String>, String> {
     let name = validate_folder_name(raw)?;
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load_folders();
     if list.iter().any(|f| f.eq_ignore_ascii_case(&name)) {
         return Err("Bu isimde bir klasör zaten var".into());

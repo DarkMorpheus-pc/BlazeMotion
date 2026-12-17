@@ -14,8 +14,9 @@ pub fn state_dir() -> PathBuf {
 }
 pub fn socket_path() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(state_dir);
     base.join("blaze-motion.sock")
 }
 
@@ -164,33 +165,8 @@ impl Config {
         self.validate()?;
         let body = self.to_toml()?;
         let dir = config_dir();
-        use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join("config.toml");
-        let tmp = dir.join(format!("config.toml.tmp.{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
-        let res = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
-            f.write_all(body.as_bytes())?;
-            f.flush()?;
-            drop(f);
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("save {}: {e}", path.display()));
-        }
+        write_private_text(&path, &body)?;
         Ok(path)
     }
 
@@ -242,6 +218,9 @@ impl Config {
         }
         if self.max_storage_gb > 10_000 {
             return Err("max_storage_gb must be 0..=10000".into());
+        }
+        if let Some(raw) = &self.clips_dir {
+            validate_clips_dir(raw)?;
         }
         if !matches!(
             self.osd_corner.as_str(),
@@ -330,14 +309,77 @@ pub fn niri_binds_kdl(cfg: &Config) -> Result<String, String> {
     Ok(out)
 }
 
-/// Write `~/.config/niri/blaze-motion.kdl` from `cfg.hotkeys`.
+/// Validate `clips_dir`: must be an absolute or `~/...` subdirectory (no flag injection, no `..`, not `/` or bare `~`).
+pub fn validate_clips_dir(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("clips_dir cannot be empty".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("clips_dir contains control characters".into());
+    }
+    if !(trimmed.starts_with('/') || trimmed.starts_with("~/")) {
+        return Err("clips_dir must be an absolute path or start with '~/'" .into());
+    }
+    let rel_part = trimmed.strip_prefix("~/").unwrap_or(trimmed);
+    if std::path::Path::new(rel_part)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("clips_dir cannot contain '..' components".into());
+    }
+    let clean_no_slash = trimmed.trim_end_matches('/');
+    if clean_no_slash.is_empty() || clean_no_slash == "~" {
+        return Err("clips_dir must point to a dedicated subdirectory, not '/' or '~'".into());
+    }
+    let home = std::env::var_os("HOME").map(|h| h.to_string_lossy().trim_end_matches('/').to_string());
+    if let Some(h) = home {
+        if !h.is_empty() && clean_no_slash == h {
+            return Err("clips_dir must point to a dedicated subdirectory, not your home root".into());
+        }
+    }
+    Ok(())
+}
+
+static CFG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_private_text(path: &std::path::Path, body: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path.parent().ok_or("missing parent directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let seq = CFG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp.{}.{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("save {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Write `~/.config/niri/blaze-motion.kdl` atomically (0600, symlink-safe) from `cfg.hotkeys`.
 pub fn install_niri_binds(cfg: &Config) -> Result<PathBuf, String> {
     let kdl = niri_binds_kdl(cfg)?;
     let dir = env_dir("XDG_CONFIG_HOME", ".config").join("niri");
     let path = dir.join("blaze-motion.kdl");
-    std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::write(&path, kdl))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    write_private_text(&path, &kdl)?;
     Ok(path)
 }
 
@@ -406,6 +448,10 @@ app_ids = ["foo.exe"]
         assert_eq!(ok.gpu.device.as_deref(), Some("0000:01:00.0"));
         assert!(Config::parse("post_trigger_tail_sec = 99").is_err());
         assert!(Config::parse("osd_corner = \"center\"").is_err());
+        assert!(Config::parse("clips_dir = \"-flag\"").is_err());
+        assert!(Config::parse("clips_dir = \"/\"").is_err());
+        assert!(Config::parse("clips_dir = \"~/../etc\"").is_err());
+        assert!(Config::parse("clips_dir = \"~/Videos/BlazeMotion\"").is_ok());
         // 3600s at 20 Mbps (~8.6 GB) exceeds the 4 GiB tmpfs ring safety cap
         assert!(Config::parse("extended_buffer_sec = 3600\nbitrate_kbps = 20000").is_err());
         assert!(Config::parse(

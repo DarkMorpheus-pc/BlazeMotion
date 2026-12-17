@@ -61,10 +61,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const totalSizeMB =
     Math.round(clips.reduce((acc, c) => acc + c.sizeMB, 0) * 10) / 10;
   const totalSizeGB = (totalSizeMB / 1024).toFixed(2);
-  const quotaPct = Math.min(
-    100,
-    Math.round((totalSizeMB / (settings.maxStorageQuotaGB * 1024)) * 100)
-  );
+  const hasQuota = settings.maxStorageQuotaGB > 0;
+  const quotaPct = hasQuota
+    ? Math.min(100, Math.round((totalSizeMB / (settings.maxStorageQuotaGB * 1024)) * 100))
+    : 0;
 
   const statusTabs: { id: ClipStatusFilter; label: string }[] = [
     { id: 'all', label: 'Tümü' },
@@ -101,10 +101,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="flex items-center gap-6 text-xs text-[#A6A19B] shrink-0">
           <div>
             <div className="text-[#F4F1EC] font-medium font-mono tabular-nums">
-              {totalSizeMB} MB ({totalSizeGB} / {settings.maxStorageQuotaGB} GB)
+              {totalSizeMB} MB ({totalSizeGB} /{' '}
+              {hasQuota ? `${settings.maxStorageQuotaGB} GB` : 'Sınırsız'})
             </div>
             <div className="text-[#75706A] mt-0.5">
-              Kotanın %{quotaPct} kadarı kullanımda
+              {hasQuota ? `Kotanın %${quotaPct} kadarı kullanımda` : 'Depolama kotası sınırsız'}
             </div>
           </div>
           <div className="h-7 w-px bg-white/[0.08]" />

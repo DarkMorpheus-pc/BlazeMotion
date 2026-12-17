@@ -324,7 +324,7 @@ export function daemonClipToUi(c: DaemonClipRecord): GameClip {
     title: c.title,
     game: c.game,
     processName: c.encoder,
-    thumbnailUrl: c.thumbnail_path ? `/api/media/${c.id}` : '',
+    thumbnailUrl: c.thumbnail_path ? `/api/thumb/${c.id}` : '',
     videoBlobUrl: `/api/media/${c.id}`,
     durationSec,
     trimStartSec: Math.min(durationSec, Math.max(0, c.trim_start_sec)),

@@ -266,8 +266,12 @@ export default function App() {
       try {
         const saved = await daemonClient.setConfig(next);
         setDaemonConfig(saved);
-        const toml = await daemonClient.getConfigToml();
+        const [toml, gpus] = await Promise.all([
+          daemonClient.getConfigToml(),
+          daemonClient.getGpus(false).catch(() => null),
+        ]);
         setDaemonConfigToml(toml);
+        if (gpus) setGpuReport(gpus);
         await refreshStatus();
         if (toastTitle) {
           showToast(toastTitle, 'config.toml diske yazıldı ve canlı uygulandı');

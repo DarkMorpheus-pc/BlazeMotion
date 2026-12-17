@@ -145,6 +145,55 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         || a.gpu != b.gpu
 }
 
+#[derive(Clone)]
+pub struct StartSpec {
+    pub gen: u64,
+    pub connector: String,
+    pub render_node: String,
+    pub encoder: String,
+    pub gpu_id: String,
+    pub ring_dir: PathBuf,
+    pub window: u32,
+    pub bitrate_kbps: u32,
+    pub fps: u32,
+    pub audio_arg: String,
+}
+
+pub struct StartedHelper {
+    pub gen: u64,
+    pub pid: u32,
+    pub screencast: ScreenCast,
+    pub child: std::process::Child,
+    pub keep_alive: Option<std::process::ChildStdin>,
+}
+
+/// Starts Niri ScreenCast and spawns `blaze-capture` completely OFF the daemon mutex.
+pub fn spawn_helper_off_lock(spec: &StartSpec) -> Result<StartedHelper, String> {
+    ring::ensure_private_dir(&spec.ring_dir).map_err(|e| format!("ring dir: {e}"))?;
+    let sc = ScreenCast::start(&spec.connector)?;
+    let mut cmd = Command::new(helper_path());
+    cmd.args(["--node", &sc.node_id.to_string(), "--ring"])
+        .arg(&spec.ring_dir)
+        .args(["--seg", &SEG_SECS.to_string(), "--window", &spec.window.to_string()])
+        .args(["--encoder", &spec.encoder, "--render", &spec.render_node])
+        .args(["--bitrate-kbps", &spec.bitrate_kbps.to_string(), "--fps", &spec.fps.to_string()])
+        .arg("--exit-on-stdin-eof")
+        .args(["--audio", &spec.audio_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn blaze-capture: {e}"))?;
+    let keep_alive = child.stdin.take();
+    let pid = child.id();
+    eprintln!("capture: helper started (pid {pid}) on {} [{}]", spec.connector, spec.gpu_id);
+    Ok(StartedHelper { gen: spec.gen, pid, screencast: sc, child, keep_alive })
+}
+
 impl Recorder {
     pub fn new(cfg: &Config) -> Recorder {
         Recorder {
@@ -235,95 +284,89 @@ impl Recorder {
         self.pid.is_some()
     }
 
-    /// Apply a live config update: updates clips_dir, re-picks GPU from cache, and restarts helper if needed.
-    pub fn apply_config(
-        &mut self,
-        old: &Config,
-        new: &Config,
-        wanted: bool,
-        on_exit: impl Fn(u64, bool) + Send + 'static,
-    ) {
+    /// Fast, lock-safe config update; returns whether the supervisor should restart the helper.
+    pub fn update_config_fast(&mut self, old: &Config, new: &Config) -> bool {
         self.clips_dir = new.resolved_clips_dir();
         if old.gpu != new.gpu {
             if let Some(report) = &self.gpu_report {
                 self.chosen = Some(choose_from_report(report, new));
             }
         }
-        let needs_restart = self.is_recording() && capture_settings_changed(old, new);
-        if needs_restart {
-            self.stop();
-            self.crash_looped = false;
-            self.restarts = 0;
-        }
-        self.want(wanted, new, on_exit);
+        self.is_recording() && capture_settings_changed(old, new)
     }
 
-    /// Apply the buffer policy decision.
-    pub fn want(&mut self, wanted: bool, cfg: &Config, on_exit: impl Fn(u64, bool) + Send + 'static) {
+    /// Fast, lock-safe reconciliation step: stops if unneeded, or returns a `StartSpec` to spawn off-lock.
+    pub fn prepare_reconcile(&mut self, wanted: bool, restart: bool, cfg: &Config) -> Option<StartSpec> {
         self.wanted = wanted;
-        if wanted {
-            if self.pid.is_none() && !self.crash_looped {
-                self.start(cfg, on_exit);
-            }
-        } else {
+        if !wanted {
             self.crash_looped = false;
             self.restarts = 0;
             self.stop();
+            return None;
         }
-    }
-
-    fn start(&mut self, cfg: &Config, on_exit: impl Fn(u64, bool) + Send + 'static) {
-        if let Err(e) = self.try_start(cfg, on_exit) {
-            eprintln!("capture start failed: {e}");
-            self.last_error = Some(e);
-            self.screencast = None;
+        if restart && self.pid.is_some() {
+            self.stop();
+            self.crash_looped = false;
+            self.restarts = 0;
         }
-    }
-
-    fn try_start(&mut self, cfg: &Config, on_exit: impl Fn(u64, bool) + Send + 'static) -> Result<(), String> {
-        self.probe(cfg);
-        let chosen = match self.chosen.as_ref().unwrap() {
-            Ok(c) => c,
-            Err(e) => return Err(e.clone()),
+        if self.pid.is_some() || self.crash_looped {
+            return None;
+        }
+        let chosen = match self.chosen.as_ref() {
+            Some(Ok(c)) => c.clone(),
+            Some(Err(e)) => {
+                self.last_error = Some(e.clone());
+                return None;
+            }
+            None => return None,
         };
-        ring::ensure_private_dir(&self.ring_dir).map_err(|e| format!("ring dir: {e}"))?;
-        let sc = ScreenCast::start(&chosen.connector)?;
-        let window = cfg.extended_buffer_sec.max(cfg.replay_buffer_sec) + cfg.post_trigger_tail_sec + 2 * SEG_SECS;
-        let mut cmd = Command::new(helper_path());
-        cmd.args(["--node", &sc.node_id.to_string(), "--ring"])
-            .arg(&self.ring_dir)
-            .args(["--seg", &SEG_SECS.to_string(), "--window", &window.to_string()])
-            .args(["--encoder", &chosen.encoder, "--render", &chosen.render_node])
-            .args(["--bitrate-kbps", &cfg.bitrate_kbps.to_string(), "--fps", &cfg.fps.to_string()])
-            .arg("--exit-on-stdin-eof")
-            .args(["--audio", &audio_arg(cfg)])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null());
-        // Be a polite neighbour of the game: lower CPU priority for the encoder process.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("spawn blaze-capture: {e}"))?;
-        let keep_alive = child.stdin.take(); // Child::wait() would close it
         self.gen += 1;
-        let gen = self.gen;
-        self.pid = Some(child.id());
-        self.screencast = Some(sc);
-        self.started_at = Some(Instant::now());
-        self.last_error = None;
-        eprintln!("capture: helper started (pid {}) on {} [{}]", child.id(), chosen.connector, chosen.gpu_id);
-        std::thread::Builder::new()
-            .name("capture-wait".into())
-            .spawn(move || {
-                let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-                drop(keep_alive);
-                on_exit(gen, ok);
-            })
-            .map_err(|e| format!("spawn waiter: {e}"))?;
-        Ok(())
+        let window = cfg.extended_buffer_sec.max(cfg.replay_buffer_sec) + cfg.post_trigger_tail_sec + 2 * SEG_SECS;
+        Some(StartSpec {
+            gen: self.gen,
+            connector: chosen.connector,
+            render_node: chosen.render_node,
+            encoder: chosen.encoder,
+            gpu_id: chosen.gpu_id,
+            ring_dir: self.ring_dir.clone(),
+            window,
+            bitrate_kbps: cfg.bitrate_kbps,
+            fps: cfg.fps,
+            audio_arg: audio_arg(cfg),
+        })
+    }
+
+    /// Commit the off-lock spawn result under the lock. Kills the spawned helper if state changed mid-flight.
+    pub fn commit_start(
+        &mut self,
+        res: Result<StartedHelper, String>,
+        on_exit: impl Fn(u64, bool) + Send + 'static,
+    ) {
+        match res {
+            Ok(mut started) => {
+                if !self.wanted || started.gen != self.gen {
+                    unsafe { libc::kill(started.pid as i32, libc::SIGTERM) };
+                    let _ = started.child.wait();
+                    return;
+                }
+                self.pid = Some(started.pid);
+                self.screencast = Some(started.screencast);
+                self.started_at = Some(Instant::now());
+                self.last_error = None;
+                let gen = started.gen;
+                let mut child = started.child;
+                let keep_alive = started.keep_alive;
+                let _ = std::thread::Builder::new().name("capture-wait".into()).spawn(move || {
+                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    drop(keep_alive);
+                    on_exit(gen, ok);
+                });
+            }
+            Err(e) => {
+                eprintln!("capture start failed: {e}");
+                self.last_error = Some(e);
+            }
+        }
     }
 
     pub fn stop(&mut self) {

@@ -102,6 +102,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [customSecInput, setCustomSecInput] = useState<string>(
     String(settings.replayBufferSec)
   );
+  const [bufferSliderDraft, setBufferSliderDraft] = useState<number>(
+    Math.min(600, settings.replayBufferSec)
+  );
+  const [bitrateDraft, setBitrateDraft] = useState<number>(settings.bitrateMbps);
+  const [quotaDraft, setQuotaDraft] = useState<string>(
+    String(settings.maxStorageQuotaGB)
+  );
   const [storageDirDraft, setStorageDirDraft] = useState<string>(
     settings.storageDirectory
   );
@@ -110,7 +117,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   useEffect(() => {
     setCustomSecInput(String(settings.replayBufferSec));
+    setBufferSliderDraft(Math.min(600, settings.replayBufferSec));
   }, [settings.replayBufferSec]);
+
+  useEffect(() => {
+    setBitrateDraft(settings.bitrateMbps);
+  }, [settings.bitrateMbps]);
+
+  useEffect(() => {
+    setQuotaDraft(String(settings.maxStorageQuotaGB));
+  }, [settings.maxStorageQuotaGB]);
 
   useEffect(() => {
     setStorageDirDraft(settings.storageDirectory);
@@ -461,7 +477,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Hassas süre ayarı (5 sn – 600 sn)
                   </label>
                   <span className="font-mono tabular-nums text-[#F4F1EC]">
-                    {settings.replayBufferSec} sn
+                    {bufferSliderDraft} sn
                   </span>
                 </div>
                 <input
@@ -471,13 +487,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   min={5}
                   max={600}
                   step={5}
-                  value={Math.min(600, settings.replayBufferSec)}
-                  onChange={(e) => {
-                    const sec = Number(e.target.value);
-                    onUpdateSettings({
-                      replayBufferSec: sec,
-                      extendedBufferSec: Math.max(settings.extendedBufferSec, sec),
-                    });
+                  value={bufferSliderDraft}
+                  onChange={(e) => setBufferSliderDraft(Number(e.target.value))}
+                  onPointerUp={() => {
+                    if (bufferSliderDraft !== settings.replayBufferSec) {
+                      onUpdateSettings({
+                        replayBufferSec: bufferSliderDraft,
+                        extendedBufferSec: Math.max(settings.extendedBufferSec, bufferSliderDraft),
+                      });
+                    }
+                  }}
+                  onKeyUp={() => {
+                    if (bufferSliderDraft !== settings.replayBufferSec) {
+                      onUpdateSettings({
+                        replayBufferSec: bufferSliderDraft,
+                        extendedBufferSec: Math.max(settings.extendedBufferSec, bufferSliderDraft),
+                      });
+                    }
                   }}
                   className="w-full accent-[#C86850]"
                 />
@@ -785,7 +811,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Hedef bit hızı
                   </label>
                   <span className="font-mono tabular-nums font-medium text-[#F4F1EC]">
-                    {settings.bitrateMbps} Mbps
+                    {bitrateDraft} Mbps
                   </span>
                 </div>
                 <input
@@ -795,10 +821,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   min={6}
                   max={80}
                   step={2}
-                  value={settings.bitrateMbps}
-                  onChange={(e) =>
-                    onUpdateSettings({ bitrateMbps: Number(e.target.value) })
-                  }
+                  value={bitrateDraft}
+                  onChange={(e) => setBitrateDraft(Number(e.target.value))}
+                  onPointerUp={() => {
+                    if (bitrateDraft !== settings.bitrateMbps) {
+                      onUpdateSettings({ bitrateMbps: bitrateDraft });
+                    }
+                  }}
+                  onKeyUp={() => {
+                    if (bitrateDraft !== settings.bitrateMbps) {
+                      onUpdateSettings({ bitrateMbps: bitrateDraft });
+                    }
+                  }}
                   className="w-full accent-[#C86850]"
                 />
               </div>
@@ -842,12 +876,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   disabled={!daemonOnline}
                   min={0}
                   max={10000}
-                  value={settings.maxStorageQuotaGB}
-                  onChange={(e) =>
-                    onUpdateSettings({
-                      maxStorageQuotaGB: Math.max(0, Number(e.target.value) || 0),
-                    })
-                  }
+                  value={quotaDraft}
+                  onChange={(e) => setQuotaDraft(e.target.value)}
+                  onBlur={() => {
+                    const parsed = Math.max(0, Math.min(10000, Math.round(Number(quotaDraft) || 0)));
+                    setQuotaDraft(String(parsed));
+                    if (parsed !== settings.maxStorageQuotaGB) {
+                      onUpdateSettings({ maxStorageQuotaGB: parsed });
+                    }
+                  }}
                   className="w-full h-9 px-3 bg-[#131312] border border-white/[0.08] rounded-lg text-xs font-mono text-[#F4F1EC]"
                 />
               </div>

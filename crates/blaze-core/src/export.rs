@@ -1,11 +1,14 @@
 //! Real ffmpeg clip exporter (low-priority, never run while gaming).
 
-use crate::clips::ClipRecord;
+use crate::clips::{self, ClipRecord};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -144,21 +147,39 @@ pub fn build_ffmpeg_args(
     args
 }
 
-/// Run ffmpeg (nice 19) and write to `<clips_dir>/exports/<id>_<preset>.<ext>`.
+/// Run ffmpeg (nice 19) and atomically write to `<clips_dir>/exports/<id>_<preset>.<ext>` (0600, symlink-safe).
 pub fn run_export(
     clips_dir: &Path,
     clip: &ClipRecord,
     preset: ExportPresetId,
     render_node: Option<&str>,
 ) -> Result<ExportResult, String> {
+    clips::validate_clip_id(&clip.id)?;
     let export_dir = clips_dir.join("exports");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&export_dir)
         .map_err(|e| format!("create exports dir: {e}"))?;
+    let md = std::fs::symlink_metadata(&export_dir).map_err(|e| format!("stat exports dir: {e}"))?;
+    if !md.is_dir() {
+        return Err("exports path is not a real directory".into());
+    }
     let out_path = export_dir.join(format!("{}_{}.{}", clip.id, preset.suffix(), preset.ext()));
-    let args = build_ffmpeg_args(clip, preset, &out_path, render_node);
+    if let Ok(omd) = std::fs::symlink_metadata(&out_path) {
+        if omd.file_type().is_symlink() {
+            return Err("refusing to overwrite symlink in exports directory".into());
+        }
+    }
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = export_dir.join(format!(
+        ".tmp_{}_{}_{}.{}",
+        clip.id,
+        std::process::id(),
+        seq,
+        preset.ext()
+    ));
+    let args = build_ffmpeg_args(clip, preset, &tmp_path, render_node);
 
     let mut cmd = Command::new("nice");
     cmd.args(["-n", "19", "ffmpeg"]).args(&args).stdin(Stdio::null());
@@ -168,9 +189,16 @@ pub fn run_export(
             Ok(())
         });
     }
-    let out = cmd.output().map_err(|e| format!("run ffmpeg: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("run ffmpeg: {e}"));
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
     if !out.status.success() {
-        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&tmp_path);
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if msg.is_empty() {
             format!("ffmpeg export failed (exit {:?})", out.status.code())
@@ -178,7 +206,11 @@ pub fn run_export(
             format!("ffmpeg export failed: {msg}")
         });
     }
-    let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    std::fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("commit export: {e}")
+    })?;
     let size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     Ok(ExportResult {
         clip_id: clip.id.clone(),

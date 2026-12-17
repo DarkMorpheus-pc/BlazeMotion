@@ -48,7 +48,7 @@ export const ClipCard: React.FC<ClipCardProps> = ({
             aria-label={`${clip.title} klibini düzenleyicide aç`}
             className="relative w-36 aspect-video rounded-lg overflow-hidden bg-[#222120] shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C86850]"
           >
-            {!imgFailed ? (
+            {clip.thumbnailUrl && !imgFailed ? (
               <img
                 src={clip.thumbnailUrl}
                 alt={`${clip.game} - ${clip.title}`}
@@ -170,7 +170,7 @@ export const ClipCard: React.FC<ClipCardProps> = ({
             aria-label={`${clip.title} klibini düzenleyicide aç`}
             className="w-full h-full block text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#C86850]"
           >
-            {!imgFailed ? (
+            {clip.thumbnailUrl && !imgFailed ? (
               <img
                 src={clip.thumbnailUrl}
                 alt={`${clip.game} - ${clip.title}`}

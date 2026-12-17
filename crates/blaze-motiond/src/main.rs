@@ -25,6 +25,7 @@ struct Shared {
     session: Session,
     subs: Vec<Sender<String>>,
     rec: Recorder,
+    sup_tx: Sender<bool>,
     /// window id -> (app_id, had_title) of the last detection, to skip rework
     seen: HashMap<u64, (Option<String>, bool)>,
 }
@@ -64,22 +65,21 @@ fn broadcast(sh: &mut Shared, events: &[Event]) {
 }
 
 fn handle_window(state: &State, w: WindowInfo) {
-    let mut sh = lock_state(state);
-    let sig = (w.app_id.clone(), w.title.as_deref().is_some_and(|t| !t.is_empty()));
-    if sh.seen.get(&w.id) == Some(&sig) {
-        return; // title churn on an already classified window
-    }
-    sh.seen.insert(w.id, sig);
-    let detected = detect::detect(&w, &sh.cfg.games, &LinuxProc);
-    let evs = sh.session.window_update(w.id, detected, now());
-    finish(&mut sh, state, evs);
+    let evs = {
+        let mut sh = lock_state(state);
+        let sig = (w.app_id.clone(), w.title.as_deref().is_some_and(|t| !t.is_empty()));
+        if sh.seen.get(&w.id) == Some(&sig) {
+            return; // title churn on an already classified window
+        }
+        sh.seen.insert(w.id, sig);
+        let detected = detect::detect(&w, &sh.cfg.games, &LinuxProc);
+        sh.session.window_update(w.id, detected, now())
+    };
+    finish(state, evs);
 }
 
-fn apply_policy(sh: &mut Shared, state: &State) {
-    let wanted = blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand);
-    let st = state.clone();
-    let cfg = sh.cfg.clone();
-    sh.rec.want(wanted, &cfg, move |gen, ok| on_helper_exit(&st, gen, ok));
+fn request_reconcile(sh: &Shared, restart: bool) {
+    let _ = sh.sup_tx.send(restart);
 }
 
 fn on_helper_exit(state: &State, gen: u64, ok: bool) {
@@ -88,32 +88,37 @@ fn on_helper_exit(state: &State, gen: u64, ok: bool) {
         let st = state.clone();
         std::thread::spawn(move || {
             std::thread::sleep(d);
-            let mut sh = lock_state(&st);
-            apply_policy(&mut sh, &st);
+            let sh = lock_state(&st);
+            request_reconcile(&sh, false);
         });
     }
 }
 
-fn finish(sh: &mut Shared, state: &State, evs: Vec<Event>) {
+fn finish(state: &State, evs: Vec<Event>) {
     if evs.is_empty() {
         return;
     }
-    for e in &evs {
-        match e {
-            Event::GameStarted { game, category } => {
-                eprintln!("game started: {} [{}]", sanitize_log(&game.name), category.id())
+    let pending_snapshot = {
+        let mut sh = lock_state(state);
+        for e in &evs {
+            match e {
+                Event::GameStarted { game, category } => {
+                    eprintln!("game started: {} [{}]", sanitize_log(&game.name), category.id())
+                }
+                Event::GameExited { game, category, played_secs } => eprintln!(
+                    "game exited: {} [{}] after {played_secs}s -> trends sync queued",
+                    sanitize_log(&game.name),
+                    category.id()
+                ),
+                _ => {}
             }
-            Event::GameExited { game, category, played_secs } => eprintln!(
-                "game exited: {} [{}] after {played_secs}s -> trends sync queued",
-                sanitize_log(&game.name),
-                category.id()
-            ),
-            _ => {}
         }
-    }
-    persist_pending(&sh.session.pending_sync);
-    broadcast(sh, &evs);
-    apply_policy(sh, state);
+        broadcast(&mut sh, &evs);
+        request_reconcile(&sh, false);
+        sh.session.pending_sync.clone()
+    };
+    // Disk I/O happens completely off the daemon mutex.
+    persist_pending(&pending_snapshot);
 }
 
 fn status(sh: &Shared) -> Status {
@@ -284,6 +289,40 @@ fn handle_request(state: &State, req: Request) -> Response {
             };
         }
         Request::ExportClip { id, preset } => return export_clip(state, id, preset),
+        Request::SetConfig { config: next } => {
+            // Validate and persist config.toml completely off the daemon mutex.
+            if let Err(e) = next.save() {
+                return Response::err(e);
+            }
+            let hotkeys_changed = {
+                let mut sh = lock_state(state);
+                let old = std::mem::replace(&mut sh.cfg, next.clone());
+                let restart = sh.rec.update_config_fast(&old, &next);
+                broadcast(&mut sh, &[Event::ConfigUpdated]);
+                request_reconcile(&sh, restart);
+                old.hotkeys != next.hotkeys
+            };
+            if hotkeys_changed {
+                let _ = config::install_niri_binds(&next);
+            }
+            return Response::data(serde_json::to_value(&next).unwrap());
+        }
+        Request::InstallBinds => {
+            let cfg = lock_state(state).cfg.clone();
+            return match config::install_niri_binds(&cfg) {
+                Ok(path) => Response::data(serde_json::json!({ "path": path.to_string_lossy() })),
+                Err(e) => Response::err(e),
+            };
+        }
+        Request::AckSync => {
+            let acked = lock_state(state).session.ack_sync();
+            return if acked {
+                persist_pending(&None);
+                Response::ok()
+            } else {
+                Response::err("a game is running; trends sync is deferred until it exits")
+            };
+        }
         _ => {}
     }
 
@@ -301,16 +340,8 @@ fn handle_request(state: &State, req: Request) -> Response {
             }
             sh.on_demand = on;
             eprintln!("buffer {}", if on { "on" } else { "off" });
-            apply_policy(&mut sh, state);
+            request_reconcile(&sh, false);
             Response::ok()
-        }
-        Request::AckSync => {
-            if sh.session.ack_sync() {
-                persist_pending(&None);
-                Response::ok()
-            } else {
-                Response::err("a game is running; trends sync is deferred until it exits")
-            }
         }
         Request::GetConfig => Response::data(serde_json::to_value(&sh.cfg).unwrap()),
         Request::GetConfigToml => match sh.cfg.to_toml() {
@@ -318,25 +349,6 @@ fn handle_request(state: &State, req: Request) -> Response {
                 "toml": toml,
                 "path": config::config_dir().join("config.toml").to_string_lossy(),
             })),
-            Err(e) => Response::err(e),
-        },
-        Request::SetConfig { config: next } => {
-            if let Err(e) = next.save() {
-                return Response::err(e);
-            }
-            let old = std::mem::replace(&mut sh.cfg, next.clone());
-            if old.hotkeys != sh.cfg.hotkeys {
-                let _ = config::install_niri_binds(&sh.cfg);
-            }
-            let wanted = blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand);
-            let st = state.clone();
-            let cfg_copy = sh.cfg.clone();
-            sh.rec.apply_config(&old, &cfg_copy, wanted, move |gen, ok| on_helper_exit(&st, gen, ok));
-            broadcast(&mut sh, &[Event::ConfigUpdated]);
-            Response::data(serde_json::to_value(&sh.cfg).unwrap())
-        }
-        Request::InstallBinds => match config::install_niri_binds(&sh.cfg) {
-            Ok(path) => Response::data(serde_json::json!({ "path": path.to_string_lossy() })),
             Err(e) => Response::err(e),
         },
         Request::Subscribe => Response::err("subscribe handled by connection loop"),
@@ -349,7 +361,10 @@ fn handle_request(state: &State, req: Request) -> Response {
         | Request::ListFolders
         | Request::CreateFolder { .. }
         | Request::ListAudioNodes
-        | Request::ExportClip { .. } => unreachable!(),
+        | Request::ExportClip { .. }
+        | Request::SetConfig { .. }
+        | Request::InstallBinds
+        | Request::AckSync => unreachable!(),
     }
 }
 
@@ -449,21 +464,51 @@ fn main() {
     session.pending_sync = load_pending();
 
     let cfg_for_rec = cfg.clone();
+    let (sup_tx, sup_rx) = channel::<bool>();
     let state: State = Arc::new(Mutex::new(Shared {
         on_demand: false,
         cfg,
         session,
         subs: Vec::new(),
         rec: Recorder::new(&cfg_for_rec),
+        sup_tx,
         seen: HashMap::new(),
     }));
     {
-        // Probe GPUs / start the buffer before accepting clients (never mid-game).
+        // Probe GPUs once at startup (never mid-game).
         let mut sh = lock_state(&state);
         let cfg = sh.cfg.clone();
         sh.rec.probe(&cfg);
-        apply_policy(&mut sh, &state);
+        request_reconcile(&sh, false);
     }
+
+    // Dedicated capture supervisor thread: executes slow D-Bus ScreenCast + helper spawn off-lock.
+    let sup_state = state.clone();
+    std::thread::Builder::new()
+        .name("capture-sup".into())
+        .spawn(move || {
+            while let Ok(mut restart) = sup_rx.recv() {
+                while let Ok(more) = sup_rx.try_recv() {
+                    restart |= more;
+                }
+                let spec = {
+                    let mut sh = lock_state(&sup_state);
+                    let wanted =
+                        blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand);
+                    let cfg_copy = sh.cfg.clone();
+                    sh.rec.prepare_reconcile(wanted, restart, &cfg_copy)
+                };
+                if let Some(spec) = spec {
+                    let res = capture::spawn_helper_off_lock(&spec);
+                    let st = sup_state.clone();
+                    lock_state(&sup_state)
+                        .rec
+                        .commit_start(res, move |gen, ok| on_helper_exit(&st, gen, ok));
+                }
+            }
+        })
+        .expect("spawn capture supervisor");
+
     eprintln!("blaze-motiond {} listening on {}", env!("CARGO_PKG_VERSION"), config::socket_path().display());
 
     let niri_state = state.clone();
@@ -480,21 +525,27 @@ fn main() {
                     }
                     niri::NiriEvent::Changed(w) => handle_window(&niri_state, w),
                     niri::NiriEvent::Closed(id) => {
-                        let mut sh = lock_state(&niri_state);
-                        sh.seen.remove(&id);
-                        let evs = sh.session.window_closed(id, now());
-                        finish(&mut sh, &niri_state, evs);
+                        let evs = {
+                            let mut sh = lock_state(&niri_state);
+                            sh.seen.remove(&id);
+                            sh.session.window_closed(id, now())
+                        };
+                        finish(&niri_state, evs);
                     }
                 },
                 || {
                     // Compositor gone: end any running session cleanly.
-                    let mut sh = lock_state(&disc_state);
-                    let ids: Vec<u64> = sh.seen.keys().copied().collect();
-                    sh.seen.clear();
-                    for id in ids {
-                        let evs = sh.session.window_closed(id, now());
-                        finish(&mut sh, &disc_state, evs);
-                    }
+                    let all_evs = {
+                        let mut sh = lock_state(&disc_state);
+                        let ids: Vec<u64> = sh.seen.keys().copied().collect();
+                        sh.seen.clear();
+                        let mut evs = Vec::new();
+                        for id in ids {
+                            evs.extend(sh.session.window_closed(id, now()));
+                        }
+                        evs
+                    };
+                    finish(&disc_state, all_evs);
                 },
             )
         })

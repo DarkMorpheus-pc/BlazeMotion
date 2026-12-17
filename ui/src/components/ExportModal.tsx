@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, Loader2, X } from 'lucide-react';
 import { DaemonExportResult } from '../api/daemonClient';
 import { EXPORT_PRESETS } from '../data/initialData';
@@ -31,6 +31,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportResult, setExportResult] = useState<DaemonExportResult | null>(null);
 
+  useEffect(() => {
+    setExportError(null);
+    setExportResult(null);
+    setIsExporting(false);
+    setCopiedPath(false);
+  }, [clip?.id]);
+
   if (!clip) return null;
 
   const trimmedDuration = Math.max(1, clip.trimEndSec - clip.trimStartSec);
@@ -50,8 +57,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         qualityTier: 'Yüksek' as const,
       };
 
+  const presetSuffix: Record<ExportPreset['id'], string> = {
+    'discord-10': 'discord10',
+    'discord-25': 'discord25',
+    'shorts-vertical': 'shorts9x16',
+    'lossless-mkv': 'lossless',
+  };
+
   const ffmpegPreview = activePreset.targetSizeMB
-    ? `nice -n 19 ffmpeg -ss ${clip.trimStartSec.toFixed(2)} -to ${clip.trimEndSec.toFixed(2)} -vaapi_device /dev/dri/renderD128 -i "${clip.localFilePath}" -c:v hevc_vaapi -b:v ${bitrateCalc.videoBitrateKbps}k -c:a aac -b:a 160k exports/${clip.id}_${activePreset.id}.mp4`
+    ? `nice -n 19 ffmpeg -ss ${clip.trimStartSec.toFixed(2)} -to ${clip.trimEndSec.toFixed(2)} -i "${clip.localFilePath}" -c:v hevc_vaapi -b:v ${bitrateCalc.videoBitrateKbps}k -c:a aac -b:a 160k exports/${clip.id}_${presetSuffix[activePreset.id]}.mp4`
     : `nice -n 19 ffmpeg -ss ${clip.trimStartSec.toFixed(2)} -to ${clip.trimEndSec.toFixed(2)} -i "${clip.localFilePath}" -map 0 -c copy exports/${clip.id}_lossless.mkv`;
 
   const handleCopyPath = async () => {

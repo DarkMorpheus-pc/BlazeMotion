@@ -585,8 +585,10 @@ async function startServer(): Promise<void> {
     });
 
     sock.on('error', () => {
-      res.write(`event: offline\ndata: {"daemonOffline":true}\n\n`);
-      res.end();
+      if (!res.writableEnded) {
+        res.write(`event: offline\ndata: {"daemonOffline":true}\n\n`);
+        res.end();
+      }
     });
 
     sock.on('close', () => {
@@ -642,14 +644,41 @@ async function startServer(): Promise<void> {
       const range = req.headers.range;
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', found.mime);
+
+      const pipeFile = (opts?: { start: number; end: number }) => {
+        const stream = fs.createReadStream(found!.filePath, opts);
+        req.on('close', () => stream.destroy());
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).end();
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+        stream.pipe(res);
+      };
+
       if (range) {
         const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (!m) {
-          res.status(416).end();
+        if (!m || (!m[1] && !m[2])) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
           return;
         }
-        const start = m[1] ? Number(m[1]) : 0;
-        const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        let start: number;
+        let end: number;
+        if (!m[1] && m[2]) {
+          // Suffix range: last N bytes
+          const suffix = Number(m[2]);
+          if (suffix <= 0) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = Number(m[1]);
+          end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+        }
         if (start >= total || start > end) {
           res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
           return;
@@ -657,11 +686,50 @@ async function startServer(): Promise<void> {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
         res.setHeader('Content-Length', end - start + 1);
-        fs.createReadStream(found.filePath, { start, end }).pipe(res);
+        pipeFile({ start, end });
       } else {
         res.setHeader('Content-Length', total);
-        fs.createReadStream(found.filePath).pipe(res);
+        pipeFile();
       }
+    } catch {
+      res.status(503).send('Daemon erişilemiyor');
+    }
+  });
+
+  app.get('/api/thumb/:id', async (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+      res.status(400).send('Geçersiz klip kimliği');
+      return;
+    }
+    try {
+      const statusReply = await callDaemonRpc({ cmd: 'status' }, 5000);
+      const clipsDir = (statusReply.data as { clips_dir?: string } | undefined)?.clips_dir;
+      if (!clipsDir) {
+        res.status(503).send('Klip dizini alınamadı');
+        return;
+      }
+      const thumbPath = path.join(clipsDir, `${id}.jpg`);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(thumbPath);
+      } catch {
+        res.status(404).send('Küçük resim yok');
+        return;
+      }
+      if (!st.isFile()) {
+        res.status(404).send('Küçük resim yok');
+        return;
+      }
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Content-Length', st.size);
+      const stream = fs.createReadStream(thumbPath);
+      req.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else if (!res.writableEnded) res.end();
+      });
+      stream.pipe(res);
     } catch {
       res.status(503).send('Daemon erişilemiyor');
     }

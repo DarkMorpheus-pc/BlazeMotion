@@ -166,9 +166,9 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
     []
   );
 
-  // Trigger network fetch ONLY when idle (!postGameSync.isInGame) or on first initial mount before entering a game
+  // Trigger network fetch ONLY when idle (!postGameSync.isInGame) — never mid-game, even on initial mount
   useEffect(() => {
-    if (postGameSync.isInGame && hasLoadedInitialRef.current) {
+    if (postGameSync.isInGame) {
       // Strictly block background network fetches while a game is running to guarantee zero FPS impact
       return;
     }
@@ -648,6 +648,7 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
           <div className="pt-1">
             <button
               type="button"
+              disabled={postGameSync.isInGame}
               onClick={() =>
                 fetchFeed(
                   feedMode,
@@ -656,7 +657,7 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
                   true
                 )
               }
-              className="h-9 px-4 rounded-lg bg-[#C86850] hover:bg-[#D4745C] text-[#131312] text-xs font-medium transition-colors duration-150 inline-flex items-center gap-2 whitespace-nowrap"
+              className="h-9 px-4 rounded-lg bg-[#C86850] hover:bg-[#D4745C] disabled:opacity-40 text-[#131312] text-xs font-medium transition-colors duration-150 inline-flex items-center gap-2 whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />
               <span>Bağlantıyı tekrar dene</span>
@@ -674,6 +675,7 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
           <h2 className="text-sm font-medium text-[#F4F1EC]">{errorMessage}</h2>
           <button
             type="button"
+            disabled={postGameSync.isInGame}
             onClick={() =>
               fetchFeed(
                 feedMode,
@@ -682,7 +684,7 @@ export const TrendingGamesView: React.FC<TrendingGamesViewProps> = ({
                 true
               )
             }
-            className="h-9 px-4 rounded-lg bg-[#C86850] hover:bg-[#D4745C] text-[#131312] text-xs font-medium transition-colors duration-150"
+            className="h-9 px-4 rounded-lg bg-[#C86850] hover:bg-[#D4745C] disabled:opacity-40 text-[#131312] text-xs font-medium transition-colors duration-150"
           >
             Tekrar dene
           </button>
