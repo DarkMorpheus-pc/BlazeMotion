@@ -4,6 +4,7 @@
 //! When Blaze Motion is closed the bind is a silent no-op (exit 3).
 
 use blaze_core::config::{self, Config};
+use blaze_core::export::ExportPresetId;
 use blaze_core::protocol::{Request, Response};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -11,7 +12,22 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: blazectl <command>\n  save-clip [--long]\n  bookmark\n  buffer on|off   (buffer_mode = on-demand)\n  status\n  ack-sync\n  events          stream game/clip events (JSON lines)\n  install-binds   write ~/.config/niri/blaze-motion.kdl\n  print-binds\n  gpus [--force]  show GPUs, working encoders and the automatic choice"
+        "usage: blazectl <command>\n\
+         \x20 save-clip [--long]\n\
+         \x20 bookmark\n\
+         \x20 buffer on|off              (buffer_mode = on-demand)\n\
+         \x20 status\n\
+         \x20 ack-sync\n\
+         \x20 events                     stream game/clip events (JSON lines)\n\
+         \x20 clips                      list saved clips and folders\n\
+         \x20 delete-clip <id>\n\
+         \x20 create-folder <name>\n\
+         \x20 config [--toml]            show active daemon config\n\
+         \x20 audio-nodes                list live PipeWire audio nodes\n\
+         \x20 export <id> <preset>       discord-10 | discord-25 | shorts-vertical | lossless-mkv\n\
+         \x20 install-binds              write ~/.config/niri/blaze-motion.kdl\n\
+         \x20 print-binds\n\
+         \x20 gpus [--force]             show GPUs, working encoders and the automatic choice"
     );
     ExitCode::from(64)
 }
@@ -64,6 +80,22 @@ fn main() -> ExitCode {
         ["buffer", "off"] => simple(Request::Buffer { on: false }),
         ["status"] => simple(Request::Status),
         ["ack-sync"] => simple(Request::AckSync),
+        ["clips"] => simple(Request::ListClips),
+        ["delete-clip", id] => simple(Request::DeleteClip { id: (*id).into() }),
+        ["create-folder", name] => simple(Request::CreateFolder { name: (*name).into() }),
+        ["config"] => simple(Request::GetConfig),
+        ["config", "--toml"] => simple(Request::GetConfigToml),
+        ["audio-nodes"] => simple(Request::ListAudioNodes),
+        ["export", id, preset] => {
+            let parsed: Result<ExportPresetId, _> = serde_json::from_str(&format!("\"{preset}\""));
+            match parsed {
+                Ok(p) => simple(Request::ExportClip { id: (*id).into(), preset: p }),
+                Err(_) => {
+                    eprintln!("unknown preset '{preset}' (use discord-10, discord-25, shorts-vertical, lossless-mkv)");
+                    ExitCode::from(64)
+                }
+            }
+        }
         ["events"] => match call(&Request::Subscribe) {
             Ok((Response::Ok { .. }, r)) => {
                 for l in r.lines().map_while(Result::ok) {
@@ -86,35 +118,44 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let kdl = match config::niri_binds_kdl(&cfg) {
-                Ok(k) => k,
+            if args[0] == "print-binds" {
+                match config::niri_binds_kdl(&cfg) {
+                    Ok(k) => {
+                        print!("{k}");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            match config::install_niri_binds(&cfg) {
+                Ok(path) => {
+                    println!(
+                        "wrote {}\nadd this line to your niri config.kdl (once):\n  include \"blaze-motion.kdl\"",
+                        path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
                 Err(e) => {
                     eprintln!("{e}");
-                    return ExitCode::from(2);
+                    ExitCode::from(1)
                 }
-            };
-            if args[0] == "print-binds" {
-                print!("{kdl}");
-                return ExitCode::SUCCESS;
             }
-            let dir = std::env::var_os("XDG_CONFIG_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-                .unwrap_or_default()
-                .join("niri");
-            let path = dir.join("blaze-motion.kdl");
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, kdl)) {
-                eprintln!("{}: {e}", path.display());
-                return ExitCode::from(1);
-            }
-            println!("wrote {}\nadd this line to your niri config.kdl (once):\n  include \"blaze-motion.kdl\"", path.display());
-            ExitCode::SUCCESS
         }
         _ => usage(),
     }
 }
 
 fn gpus(force: bool) -> ExitCode {
+    // Prefer daemon's cached report when it is running (unless --force).
+    if !force {
+        if let Ok((Response::Ok { data: Some(d) }, _)) = call(&Request::GetGpus { refresh: false }) {
+            println!("{}", serde_json::to_string_pretty(&d).unwrap());
+            return ExitCode::SUCCESS;
+        }
+    }
     use blaze_core::gpu::{self, SystemRunner};
     let cfg = match Config::load() {
         Ok(c) => c,

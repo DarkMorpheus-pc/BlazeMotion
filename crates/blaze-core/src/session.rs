@@ -15,7 +15,11 @@ use std::collections::HashMap;
 pub enum Event {
     GameStarted { game: GameInfo, category: Category },
     GameExited { game: GameInfo, category: Category, played_secs: u64 },
-    ClipSaved { path: String, duration_secs: u32 },
+    ClipSaved { id: String, path: String, duration_secs: u32 },
+    ClipUpdated { id: String },
+    ClipDeleted { id: String },
+    ConfigUpdated,
+    ExportFinished { id: String, output_path: String, size_bytes: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

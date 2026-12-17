@@ -96,6 +96,12 @@ pub struct Config {
     pub audio: AudioConfig,
     /// Where saved clips go (default `~/Videos/BlazeMotion`).
     pub clips_dir: Option<String>,
+    /// Maximum total size of saved clips in GB (0 = unlimited).
+    pub max_storage_gb: u32,
+    pub auto_delete_oldest: bool,
+    pub osd_enabled: bool,
+    pub osd_corner: String,
+    pub osd_sound_cue: bool,
     pub hotkeys: Vec<Hotkey>,
     pub gpu: GpuConfig,
     pub buffer_mode: BufferMode,
@@ -113,6 +119,11 @@ impl Default for Config {
             fps: 60,
             audio: AudioConfig::default(),
             clips_dir: None,
+            max_storage_gb: 50,
+            auto_delete_oldest: true,
+            osd_enabled: true,
+            osd_corner: "top-right".into(),
+            osd_sound_cue: true,
             hotkeys: vec![
                 Hotkey { action: Action::SaveClip, combo: "F8".into() },
                 Hotkey { action: Action::SaveLongClip, combo: "SHIFT+F8".into() },
@@ -124,6 +135,9 @@ impl Default for Config {
         }
     }
 }
+
+/// Hard safety limit on the tmpfs replay ring to prevent OOM (4 GiB).
+pub const MAX_RING_RAM_MB: u64 = 4096;
 
 impl Config {
     pub fn load() -> Result<Config, String> {
@@ -141,6 +155,69 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn to_toml(&self) -> Result<String, String> {
+        toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))
+    }
+
+    /// Persist `config.toml` atomically with mode 0600 inside a 0700 directory.
+    pub fn save(&self) -> Result<PathBuf, String> {
+        self.validate()?;
+        let body = self.to_toml()?;
+        let dir = config_dir();
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join("config.toml");
+        let tmp = dir.join(format!("config.toml.tmp.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.flush()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save {}: {e}", path.display()));
+        }
+        Ok(path)
+    }
+
+    pub fn resolved_clips_dir(&self) -> PathBuf {
+        match self.clips_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) if raw == "~" || raw.starts_with("~/") => {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                if raw == "~" {
+                    home
+                } else {
+                    home.join(&raw[2..])
+                }
+            }
+            Some(raw) => PathBuf::from(raw),
+            None => default_clips_dir(),
+        }
+    }
+
+    /// Estimated RAM needed by the ring buffer in MB (worst case: extended window + tail).
+    pub fn estimated_ring_ram_mb(&self) -> u64 {
+        let secs = self.extended_buffer_sec.max(self.replay_buffer_sec) as u64 + self.post_trigger_tail_sec as u64;
+        // (kbps * 1000 / 8) bytes/sec * secs / (1024 * 1024)
+        (secs * self.bitrate_kbps as u64 * 125) / (1024 * 1024)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(5..=3600).contains(&self.replay_buffer_sec) {
             return Err("replay_buffer_sec must be 5..=3600".into());
@@ -156,6 +233,21 @@ impl Config {
         }
         if !(15..=240).contains(&self.fps) {
             return Err("fps must be 15..=240".into());
+        }
+        let ram_mb = self.estimated_ring_ram_mb();
+        if ram_mb > MAX_RING_RAM_MB {
+            return Err(format!(
+                "ring buffer needs ~{ram_mb} MB RAM, exceeding the {MAX_RING_RAM_MB} MB safety cap (lower extended_buffer_sec or bitrate_kbps)"
+            ));
+        }
+        if self.max_storage_gb > 10_000 {
+            return Err("max_storage_gb must be 0..=10000".into());
+        }
+        if !matches!(
+            self.osd_corner.as_str(),
+            "top-right" | "top-left" | "bottom-right" | "bottom-left"
+        ) {
+            return Err(format!("invalid osd_corner '{}'", self.osd_corner));
         }
         for g in &self.games {
             if g.name.trim().is_empty() || (g.app_ids.is_empty() && g.steam_app_id.is_none()) {
@@ -238,6 +330,17 @@ pub fn niri_binds_kdl(cfg: &Config) -> Result<String, String> {
     Ok(out)
 }
 
+/// Write `~/.config/niri/blaze-motion.kdl` from `cfg.hotkeys`.
+pub fn install_niri_binds(cfg: &Config) -> Result<PathBuf, String> {
+    let kdl = niri_binds_kdl(cfg)?;
+    let dir = env_dir("XDG_CONFIG_HOME", ".config").join("niri");
+    let path = dir.join("blaze-motion.kdl");
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&path, kdl))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +405,9 @@ app_ids = ["foo.exe"]
         let ok = Config::parse("[gpu]\nmode = \"manual\"\ndevice = \"0000:01:00.0\"\ncodec = \"h264\"").unwrap();
         assert_eq!(ok.gpu.device.as_deref(), Some("0000:01:00.0"));
         assert!(Config::parse("post_trigger_tail_sec = 99").is_err());
+        assert!(Config::parse("osd_corner = \"center\"").is_err());
+        // 3600s at 20 Mbps (~8.6 GB) exceeds the 4 GiB tmpfs ring safety cap
+        assert!(Config::parse("extended_buffer_sec = 3600\nbitrate_kbps = 20000").is_err());
         assert!(Config::parse(
             "[[hotkeys]]\naction=\"save-clip\"\ncombo=\"f8\"\n[[hotkeys]]\naction=\"bookmark\"\ncombo=\"F8\""
         )

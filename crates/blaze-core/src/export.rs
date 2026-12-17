@@ -1,0 +1,248 @@
+//! Real ffmpeg clip exporter (low-priority, never run while gaming).
+
+use crate::clips::ClipRecord;
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportPresetId {
+    #[serde(rename = "discord-10")]
+    Discord10,
+    #[serde(rename = "discord-25")]
+    Discord25,
+    ShortsVertical,
+    LosslessMkv,
+}
+
+impl ExportPresetId {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Discord10 => "discord10",
+            Self::Discord25 => "discord25",
+            Self::ShortsVertical => "shorts9x16",
+            Self::LosslessMkv => "lossless",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::LosslessMkv => "mkv",
+            _ => "mp4",
+        }
+    }
+
+    pub fn target_size_mb(self) -> Option<f64> {
+        match self {
+            Self::Discord10 => Some(9.6),
+            Self::Discord25 => Some(24.0),
+            Self::ShortsVertical => Some(45.0),
+            Self::LosslessMkv => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub clip_id: String,
+    pub preset: ExportPresetId,
+    pub output_path: String,
+    pub size_bytes: u64,
+}
+
+/// Compute target video bitrate in kbps for a target file size (with 160 kbps audio).
+pub fn target_video_bitrate_kbps(target_mb: f64, duration_secs: f64) -> u32 {
+    let dur = duration_secs.max(1.0);
+    let total_kbps = (target_mb * 8.0 * 1024.0) / dur;
+    let video = (total_kbps - 160.0).max(500.0);
+    (video.round() as u32).clamp(500, 60_000)
+}
+
+/// Build the ffmpeg argument vector for a clip + preset.
+pub fn build_ffmpeg_args(
+    clip: &ClipRecord,
+    preset: ExportPresetId,
+    out_path: &Path,
+    render_node: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["-nostdin".into(), "-v".into(), "error".into(), "-y".into()];
+    let trim_start = clip.trim_start_sec.max(0.0);
+    let trim_end = if clip.trim_end_sec > trim_start {
+        clip.trim_end_sec
+    } else {
+        clip.duration_secs.max(trim_start + 1.0)
+    };
+    let trimmed_dur = (trim_end - trim_start).max(1.0);
+
+    if preset == ExportPresetId::LosslessMkv {
+        if trim_start > 0.05 {
+            args.extend(["-ss".into(), format!("{trim_start:.2}")]);
+        }
+        if clip.duration_secs > 0.0 && trim_end < clip.duration_secs - 0.05 {
+            args.extend(["-to".into(), format!("{trim_end:.2}")]);
+        }
+        args.extend([
+            "-i".into(),
+            clip.path.clone(),
+            "-map".into(),
+            "0".into(),
+            "-c".into(),
+            "copy".into(),
+            out_path.to_string_lossy().into_owned(),
+        ]);
+        return args;
+    }
+
+    let kbps = target_video_bitrate_kbps(preset.target_size_mb().unwrap_or(24.0), trimmed_dur);
+    if let Some(node) = render_node {
+        args.extend(["-vaapi_device".into(), node.to_string()]);
+    }
+    if trim_start > 0.05 {
+        args.extend(["-ss".into(), format!("{trim_start:.2}")]);
+    }
+    if clip.duration_secs > 0.0 && trim_end < clip.duration_secs - 0.05 {
+        args.extend(["-to".into(), format!("{trim_end:.2}")]);
+    }
+    args.extend(["-i".into(), clip.path.clone()]);
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if preset == ExportPresetId::ShortsVertical || clip.aspect_mode == "9:16" {
+        vf_parts.push("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=1080:1920".into());
+    }
+    if render_node.is_some() {
+        vf_parts.push("format=nv12,hwupload".into());
+        args.extend([
+            "-vf".into(),
+            vf_parts.join(","),
+            "-c:v".into(),
+            "hevc_vaapi".into(),
+        ]);
+    } else {
+        if !vf_parts.is_empty() {
+            args.extend(["-vf".into(), vf_parts.join(",")]);
+        }
+        args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into()]);
+    }
+    args.extend([
+        "-b:v".into(),
+        format!("{kbps}k"),
+        "-maxrate".into(),
+        format!("{kbps}k"),
+        "-bufsize".into(),
+        format!("{}k", kbps * 2),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "160k".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        out_path.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+/// Run ffmpeg (nice 19) and write to `<clips_dir>/exports/<id>_<preset>.<ext>`.
+pub fn run_export(
+    clips_dir: &Path,
+    clip: &ClipRecord,
+    preset: ExportPresetId,
+    render_node: Option<&str>,
+) -> Result<ExportResult, String> {
+    let export_dir = clips_dir.join("exports");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&export_dir)
+        .map_err(|e| format!("create exports dir: {e}"))?;
+    let out_path = export_dir.join(format!("{}_{}.{}", clip.id, preset.suffix(), preset.ext()));
+    let args = build_ffmpeg_args(clip, preset, &out_path, render_node);
+
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "ffmpeg"]).args(&args).stdin(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let out = cmd.output().map_err(|e| format!("run ffmpeg: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("ffmpeg export failed (exit {:?})", out.status.code())
+        } else {
+            format!("ffmpeg export failed: {msg}")
+        });
+    }
+    let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+    let size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    Ok(ExportResult {
+        clip_id: clip.id.clone(),
+        preset,
+        output_path: out_path.to_string_lossy().into_owned(),
+        size_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clips::default_audio_tracks;
+
+    fn sample_clip() -> ClipRecord {
+        ClipRecord {
+            id: "cs2_1".into(),
+            title: "Test".into(),
+            game: "Counter-Strike 2".into(),
+            category: None,
+            path: "/tmp/cs2_1.mp4".into(),
+            thumbnail_path: None,
+            duration_secs: 30.0,
+            trim_start_sec: 5.0,
+            trim_end_sec: 20.0,
+            size_bytes: 50_000_000,
+            saved_unix: 100,
+            origin: "hotkey".into(),
+            favorite: false,
+            is_edited: false,
+            folder: "Genel kayıtlar".into(),
+            playback_speed: 1.0,
+            aspect_mode: "16:9".into(),
+            overlay_caption: String::new(),
+            bookmarks: vec![],
+            audio_tracks: default_audio_tracks(),
+            encoder: "hevc_vaapi".into(),
+            fps: 60,
+            resolution: "1920x1080".into(),
+        }
+    }
+
+    #[test]
+    fn bitrate_fits_target_and_clamps() {
+        let kbps = target_video_bitrate_kbps(9.6, 15.0);
+        assert!(kbps > 4500 && kbps < 5500, "got {kbps}");
+        assert_eq!(target_video_bitrate_kbps(1.0, 1000.0), 500);
+    }
+
+    #[test]
+    fn lossless_uses_stream_copy_and_shorts_crops_9x16() {
+        let c = sample_clip();
+        let a = build_ffmpeg_args(&c, ExportPresetId::LosslessMkv, Path::new("/tmp/out.mkv"), None);
+        assert!(a.contains(&"copy".to_string()));
+        assert!(a.contains(&"5.00".to_string()));
+        assert!(a.contains(&"20.00".to_string()));
+
+        let b = build_ffmpeg_args(
+            &c,
+            ExportPresetId::ShortsVertical,
+            Path::new("/tmp/out.mp4"),
+            Some("/dev/dri/renderD128"),
+        );
+        assert!(b.iter().any(|x| x.contains("crop=ih*9/16")));
+        assert!(b.contains(&"hevc_vaapi".to_string()));
+    }
+}

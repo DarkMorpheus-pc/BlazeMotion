@@ -7,10 +7,12 @@
 
 use crate::screencast::ScreenCast;
 use blaze_core::category::{self, Category};
+use blaze_core::clips::{self, ClipBookmark, ClipSidecar, DEFAULT_FOLDER};
 use blaze_core::config::Config;
 use blaze_core::gpu::{self, Backend, Candidate, Selection, SystemRunner};
+use blaze_core::protocol::{ActiveEncoderInfo, GpuReport};
 use blaze_core::ring::{self, Ring};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,20 +22,24 @@ pub const SEG_SECS: u32 = 2;
 
 #[derive(Debug)]
 pub struct SavedClip {
+    pub id: String,
     pub path: String,
     pub duration_secs: u32,
 }
 
+#[derive(Clone)]
 struct Chosen {
     connector: String,
     render_node: String,
     encoder: String,
     gpu_id: String,
+    zero_copy: bool,
 }
 
 pub struct Recorder {
     ring_dir: PathBuf,
     clips_dir: PathBuf,
+    gpu_report: Option<GpuReport>,
     chosen: Option<Result<Chosen, String>>,
     screencast: Option<ScreenCast>,
     pid: Option<u32>,
@@ -52,24 +58,34 @@ fn unix_now() -> u64 {
 
 /// Niri output names equal DRM connector names (`eDP-1`); pick the first connected one on `gpu_id`.
 fn connector_on(gpu_id: &str) -> Option<String> {
-    gpu::connected_connectors(&gpu::sysfs_root()).into_iter().find(|(g, _)| g == gpu_id).map(|(_, c)| c)
+    gpu::connected_connectors(&gpu::sysfs_root())
+        .into_iter()
+        .find(|(g, _)| g == gpu_id)
+        .map(|(_, c)| c)
 }
 
-fn choose(cfg: &Config) -> Result<Chosen, String> {
+/// Run the slow ffmpeg GPU probe (call at startup or on explicit idle refresh — never mid-game).
+pub fn probe_gpu_report(cfg: &Config) -> GpuReport {
     let root = gpu::sysfs_root();
     let ctx = gpu::context(&root);
-    let cands = gpu::probe_all(&SystemRunner, gpu::enumerate(&root), &ctx, false);
-    let mut sel: Selection = gpu::select(&cands, &ctx, &cfg.gpu);
+    let gpus = gpu::probe_all(&SystemRunner, gpu::enumerate(&root), &ctx, false);
+    let selection = gpu::select(&gpus, &ctx, &cfg.gpu);
+    GpuReport { context: ctx, gpus, selection }
+}
+
+fn choose_from_report(report: &GpuReport, cfg: &Config) -> Result<Chosen, String> {
+    let mut sel: Selection = gpu::select(&report.gpus, &report.context, &cfg.gpu);
     // The capture helper only implements the VAAPI path today.
     if sel.cap.map(|c| c.backend) != Some(Backend::Vaapi) {
-        let vaapi_only: Vec<Candidate> = cands
+        let vaapi_only: Vec<Candidate> = report
+            .gpus
             .iter()
             .map(|c| Candidate {
                 caps: c.caps.iter().copied().filter(|x| x.backend == Backend::Vaapi).collect(),
                 ..c.clone()
             })
             .collect();
-        sel = gpu::select(&vaapi_only, &ctx, &cfg.gpu);
+        sel = gpu::select(&vaapi_only, &report.context, &cfg.gpu);
     }
     let (Some(gpu_id), Some(cap)) = (sel.gpu_id.clone(), sel.cap) else {
         return Err(format!("no VAAPI encoder available ({}); NVENC capture is not implemented yet", sel.reason));
@@ -82,11 +98,22 @@ fn choose(cfg: &Config) -> Result<Chosen, String> {
             "VAAPI GPU {gpu_id} does not drive the display; cross-GPU capture is not implemented yet"
         ));
     }
-    let gpu = cands.iter().find(|c| c.gpu.id == gpu_id).map(|c| c.gpu.clone()).ok_or("GPU vanished")?;
+    let gpu = report
+        .gpus
+        .iter()
+        .find(|c| c.gpu.id == gpu_id)
+        .map(|c| c.gpu.clone())
+        .ok_or("GPU vanished")?;
     let render_node = gpu.render_node.ok_or("selected GPU has no render node")?;
     let connector = connector_on(&gpu_id).ok_or("no connected output on the selected GPU")?;
     eprintln!("capture: {} on {} via {} ({})", cap.ffmpeg_encoder(), gpu_id, render_node, sel.reason);
-    Ok(Chosen { connector, render_node, encoder: cap.ffmpeg_encoder().into(), gpu_id })
+    Ok(Chosen {
+        connector,
+        render_node,
+        encoder: cap.ffmpeg_encoder().into(),
+        gpu_id,
+        zero_copy: sel.zero_copy,
+    })
 }
 
 fn audio_arg(cfg: &Config) -> String {
@@ -108,15 +135,22 @@ fn helper_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("blaze-capture"))
 }
 
+fn capture_settings_changed(a: &Config, b: &Config) -> bool {
+    a.replay_buffer_sec != b.replay_buffer_sec
+        || a.extended_buffer_sec != b.extended_buffer_sec
+        || a.post_trigger_tail_sec != b.post_trigger_tail_sec
+        || a.bitrate_kbps != b.bitrate_kbps
+        || a.fps != b.fps
+        || a.audio != b.audio
+        || a.gpu != b.gpu
+}
+
 impl Recorder {
     pub fn new(cfg: &Config) -> Recorder {
         Recorder {
             ring_dir: blaze_core::config::default_ring_dir(),
-            clips_dir: cfg
-                .clips_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(blaze_core::config::default_clips_dir),
+            clips_dir: cfg.resolved_clips_dir(),
+            gpu_report: None,
             chosen: None,
             screencast: None,
             pid: None,
@@ -132,9 +166,59 @@ impl Recorder {
 
     /// Probe GPUs once (slow: spawns ffmpeg). Call at startup, never mid-game.
     pub fn probe(&mut self, cfg: &Config) {
-        if self.chosen.is_none() {
-            self.chosen = Some(choose(cfg));
+        if self.gpu_report.is_none() {
+            let report = probe_gpu_report(cfg);
+            self.chosen = Some(choose_from_report(&report, cfg));
+            self.gpu_report = Some(report);
         }
+    }
+
+    /// Replace cached GPU report after an off-lock idle refresh.
+    pub fn set_gpu_report(&mut self, report: GpuReport, cfg: &Config) {
+        self.chosen = Some(choose_from_report(&report, cfg));
+        self.gpu_report = Some(report);
+    }
+
+    pub fn cached_gpu_report(&self, cfg: &Config) -> Option<GpuReport> {
+        self.gpu_report.as_ref().map(|r| {
+            let mut copy = r.clone();
+            copy.selection = gpu::select(&copy.gpus, &copy.context, &cfg.gpu);
+            copy
+        })
+    }
+
+    pub fn active_encoder(&self) -> Option<ActiveEncoderInfo> {
+        self.chosen.as_ref()?.as_ref().ok().map(|c| ActiveEncoderInfo {
+            gpu_id: c.gpu_id.clone(),
+            encoder: c.encoder.clone(),
+            render_node: c.render_node.clone(),
+            connector: c.connector.clone(),
+            zero_copy: c.zero_copy,
+        })
+    }
+
+    pub fn render_node(&self) -> Option<String> {
+        self.chosen.as_ref()?.as_ref().ok().map(|c| c.render_node.clone())
+    }
+
+    pub fn clips_dir(&self) -> PathBuf {
+        self.clips_dir.clone()
+    }
+
+    /// Live ring buffer telemetry: `(filled_secs, total_bytes)`.
+    pub fn ring_stats(&self, replay_window_secs: u32) -> (u32, u64) {
+        if !self.is_recording() {
+            return (0, 0);
+        }
+        let r = Ring::new(self.ring_dir.clone(), SEG_SECS);
+        let segs = r.list();
+        let secs = (segs.len() as u32).saturating_mul(SEG_SECS).min(replay_window_secs);
+        let bytes: u64 = segs.iter().map(|s| s.len).sum();
+        (secs, bytes)
+    }
+
+    pub fn pending_bookmarks_count(&self) -> usize {
+        self.bookmarks.len()
     }
 
     pub fn state_name(&self) -> String {
@@ -149,6 +233,29 @@ impl Recorder {
 
     pub fn is_recording(&self) -> bool {
         self.pid.is_some()
+    }
+
+    /// Apply a live config update: updates clips_dir, re-picks GPU from cache, and restarts helper if needed.
+    pub fn apply_config(
+        &mut self,
+        old: &Config,
+        new: &Config,
+        wanted: bool,
+        on_exit: impl Fn(u64, bool) + Send + 'static,
+    ) {
+        self.clips_dir = new.resolved_clips_dir();
+        if old.gpu != new.gpu {
+            if let Some(report) = &self.gpu_report {
+                self.chosen = Some(choose_from_report(report, new));
+            }
+        }
+        let needs_restart = self.is_recording() && capture_settings_changed(old, new);
+        if needs_restart {
+            self.stop();
+            self.crash_looped = false;
+            self.restarts = 0;
+        }
+        self.want(wanted, new, on_exit);
     }
 
     /// Apply the buffer policy decision.
@@ -190,12 +297,9 @@ impl Recorder {
             .args(["--bitrate-kbps", &cfg.bitrate_kbps.to_string(), "--fps", &cfg.fps.to_string()])
             .arg("--exit-on-stdin-eof")
             .args(["--audio", &audio_arg(cfg)])
-            // Keeping the write end open (owned by the waiter thread) tells the helper the daemon
-            // is alive; if the daemon dies the pipe closes and the helper finalizes and exits.
-            // (PR_SET_PDEATHSIG is tied to the *spawning thread*, which is wrong here.)
             .stdin(Stdio::piped())
             .stdout(Stdio::null());
-        // Be a polite neighbour of the game: lowest-but-one CPU priority for the encoder process.
+        // Be a polite neighbour of the game: lower CPU priority for the encoder process.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
@@ -270,6 +374,12 @@ impl Recorder {
             });
         }
         let retro = if long { cfg.extended_buffer_sec } else { cfg.replay_buffer_sec };
+        let encoder = self
+            .chosen
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|c| c.encoder.clone())
+            .unwrap_or_else(|| "hevc_vaapi".into());
         Ok(SavePlan {
             ring: Ring::new(self.ring_dir.clone(), SEG_SECS),
             clips_dir: self.clips_dir.clone(),
@@ -278,6 +388,9 @@ impl Recorder {
             game: game.map(str::to_owned),
             bookmarks: std::mem::take(&mut self.bookmarks),
             trigger_unix: unix_now(),
+            encoder,
+            fps: cfg.fps,
+            max_storage_gb: if cfg.auto_delete_oldest { cfg.max_storage_gb } else { 0 },
         })
     }
 }
@@ -290,6 +403,9 @@ pub struct SavePlan {
     pub game: Option<String>,
     pub bookmarks: Vec<u64>,
     pub trigger_unix: u64,
+    pub encoder: String,
+    pub fps: u32,
+    pub max_storage_gb: u32,
 }
 
 fn slug(name: &str) -> String {
@@ -337,9 +453,9 @@ pub fn execute_save(plan: SavePlan) -> Result<SavedClip, String> {
         .mode(0o700)
         .create(&plan.clips_dir)
         .map_err(|e| format!("{}: {e}", plan.clips_dir.display()))?;
-    let base = format!("{}_{}", slug(plan.game.as_deref().unwrap_or("desktop")), local_stamp(plan.trigger_unix));
-    let ts = plan.clips_dir.join(format!(".{base}.ts"));
-    let mp4 = plan.clips_dir.join(format!("{base}.mp4"));
+    let id = format!("{}_{}", slug(plan.game.as_deref().unwrap_or("desktop")), local_stamp(plan.trigger_unix));
+    let ts = plan.clips_dir.join(format!(".{id}.ts"));
+    let mp4 = plan.clips_dir.join(format!("{id}.mp4"));
     ring::concat(&segs, &ts).map_err(|e| format!("collect segments: {e}"))?;
 
     let mut cmd = Command::new("nice");
@@ -362,27 +478,60 @@ pub fn execute_save(plan: SavePlan) -> Result<SavedClip, String> {
         return Err(format!("ffmpeg remux failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
 
-    // Sidecar metadata for the library UI.
     let start = plan.trigger_unix.saturating_sub(duration as u64);
-    let offsets: Vec<i64> = plan
+    let bookmarks: Vec<ClipBookmark> = plan
         .bookmarks
         .iter()
-        .map(|b| *b as i64 - start as i64)
-        .filter(|o| *o >= 0 && *o <= duration as i64)
+        .filter_map(|b| {
+            let off = *b as i64 - start as i64;
+            (off >= 0 && off <= duration as i64).then_some(off as f64)
+        })
+        .enumerate()
+        .map(|(i, sec)| ClipBookmark {
+            id: format!("bm-{}-{i}", plan.trigger_unix),
+            time_sec: sec,
+            label: format!("Canlı işaret {}", i + 1),
+            kind: "manual".into(),
+        })
         .collect();
     let category: Option<Category> = plan.game.as_deref().map(|g| category::infer(g, &[]));
-    let meta = serde_json::json!({
-        "game": plan.game,
-        "category": category,
-        "saved_unix": plan.trigger_unix,
-        "duration_secs": duration,
-        "bookmarks_sec": offsets,
-    });
-    let side = plan.clips_dir.join(format!("{base}.json"));
-    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&side) {
-        use std::io::Write;
-        let _ = f.write_all(meta.to_string().as_bytes());
-    }
+    let game_label = plan.game.as_deref().unwrap_or("Masaüstü");
+    let sidecar = ClipSidecar {
+        title: Some(format!("{game_label} · Son {duration} sn")),
+        game: plan.game.clone(),
+        category,
+        saved_unix: Some(plan.trigger_unix),
+        duration_secs: Some(duration as f64),
+        trim_start_sec: Some(0.0),
+        trim_end_sec: Some(duration as f64),
+        origin: Some("hotkey".into()),
+        favorite: false,
+        is_edited: false,
+        folder: Some(DEFAULT_FOLDER.into()),
+        playback_speed: Some(1.0),
+        aspect_mode: Some("16:9".into()),
+        overlay_caption: String::new(),
+        bookmarks_sec: Vec::new(),
+        bookmarks,
+        audio_tracks: clips::default_audio_tracks(),
+        encoder: Some(plan.encoder),
+        fps: Some(plan.fps),
+        resolution: Some("1920x1080".into()),
+    };
+    let side = plan.clips_dir.join(format!("{id}.json"));
+    let _ = clips::write_private_json(&side, &sidecar);
     let _ = std::fs::set_permissions(&mp4, std::fs::Permissions::from_mode(0o600));
-    Ok(SavedClip { path: mp4.to_string_lossy().into_owned(), duration_secs: duration })
+
+    if plan.max_storage_gb > 0 {
+        let removed = clips::enforce_quota(&plan.clips_dir, plan.max_storage_gb);
+        if !removed.is_empty() {
+            eprintln!("quota: removed {} oldest clip(s)", removed.len());
+        }
+    }
+
+    Ok(SavedClip {
+        id,
+        path: mp4.to_string_lossy().into_owned(),
+        duration_secs: duration,
+    })
 }
