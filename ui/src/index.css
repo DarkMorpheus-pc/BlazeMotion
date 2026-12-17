@@ -1,0 +1,89 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  /* Warm-tinted graphite neutral ramp (heydamir/unslop Pass 2: neutral surfaces, content & accent carry color) */
+  --bg-canvas: #131312;
+  --bg-panel: #1A1918;
+  --bg-raised: #222120;
+  --bg-hover: #292826;
+  --border-subtle: rgba(244, 241, 236, 0.08);
+  --border-strong: rgba(244, 241, 236, 0.14);
+
+  /* Strict 3 text roles: primary, secondary, muted */
+  --text-primary: #F4F1EC;
+  --text-secondary: #A6A19B;
+  --text-muted: #75706A;
+
+  /* Single terracotta brand accent + accessible ink shade */
+  --accent-solid: #C86850;
+  --accent-hover: #D4745C;
+  --accent-ink: #DE836C;
+
+  /* Toned-down semantic channel & status colors */
+  --tone-sage: #7D9B80;
+  --tone-mineral: #789499;
+  --tone-sand: #C99E67;
+  --tone-danger: #C75C52;
+
+  /* Unified motion curve */
+  --ease-out-quart: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    letter-spacing: 0.003em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  input[type="range"]:not(:disabled),
+  input[type="checkbox"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile keycap surface (heydamir/unslop Pass 7: keyboard shortcuts become small keycaps) */
+.keycap {
+  background-color: #242321;
+  border: 1px solid rgba(244, 241, 236, 0.14);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+/* Subtle active row step with hairline top highlight */
+.surface-active {
+  background-color: #232220;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #131312;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2A2927;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3A3835;
+}
