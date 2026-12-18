@@ -25,7 +25,7 @@ fn usage() -> ExitCode {
          \x20 config [--toml]            show active daemon config\n\
          \x20 audio-nodes                list live PipeWire audio nodes\n\
          \x20 export <id> <preset>       discord-10 | discord-25 | shorts-vertical | lossless-mkv\n\
-         \x20 install-binds              write ~/.config/niri/blaze-motion.kdl\n\
+         \x20 install-binds              write SolarUI & Niri blaze-motion.kdl\n\
          \x20 print-binds\n\
          \x20 gpus [--force]             show GPUs, working encoders and the automatic choice"
     );
@@ -133,7 +133,7 @@ fn main() -> ExitCode {
             match config::install_niri_binds(&cfg) {
                 Ok(path) => {
                     println!(
-                        "wrote {}\nadd this line to your niri config.kdl (once):\n  include \"blaze-motion.kdl\"",
+                        "wrote {}\nensure your Niri config includes:\n  include optional=true \"blaze-motion.kdl\"",
                         path.display()
                     );
                     ExitCode::SUCCESS

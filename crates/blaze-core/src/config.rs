@@ -459,17 +459,36 @@ app_ids = ["foo.exe"]
 
     #[test]
     fn install_niri_binds_writes_solarui_and_niri_paths() {
+        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "blaze-motion-binds-test-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("solarui")).unwrap();
         let cfg = Config::default();
-        let primary = install_niri_binds_into(&cfg, &base, false).unwrap();
-        assert_eq!(primary, base.join("solarui/blaze-motion.kdl"));
+
+        // 1. Standalone Niri (no solarui dir, solarui_system_present=false)
+        let p_niri = install_niri_binds_into(&cfg, &base, false).unwrap();
+        assert_eq!(p_niri, base.join("niri/blaze-motion.kdl"));
+        assert!(!base.join("solarui/blaze-motion.kdl").exists());
+        assert_eq!(std::fs::symlink_metadata(&p_niri).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 2. BlazeOS SolarUI present via /etc/solarui/niri.kdl even before ~/.config/solarui exists
+        let p_sys = install_niri_binds_into(&cfg, &base, true).unwrap();
+        assert_eq!(p_sys, base.join("solarui/blaze-motion.kdl"));
         assert!(base.join("solarui/blaze-motion.kdl").is_file());
-        assert!(base.join("niri/blaze-motion.kdl").is_file());
+        assert_eq!(std::fs::symlink_metadata(&p_sys).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 3. Symlink planted at destination is atomically replaced without following it
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, "KEEP").unwrap();
+        std::fs::remove_file(&p_sys).unwrap();
+        std::os::unix::fs::symlink(&victim, &p_sys).unwrap();
+        let p_replaced = install_niri_binds_into(&cfg, &base, false).unwrap();
+        assert_eq!(p_replaced, p_sys);
+        assert!(!std::fs::symlink_metadata(&p_replaced).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

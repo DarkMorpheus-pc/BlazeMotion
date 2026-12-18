@@ -4,8 +4,10 @@
 use blaze_core::detect::WindowInfo;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub enum NiriEvent {
     /// Full snapshot (sent once at connect).
@@ -38,16 +40,74 @@ pub fn parse_event(line: &str) -> Option<NiriEvent> {
     None
 }
 
+/// Discover candidate Niri IPC socket paths: first the explicit `NIRI_SOCKET` env var (if set),
+/// followed by owned, non-symlink `niri.*.sock` Unix sockets in `runtime_dir` sorted newest-first.
+/// This allows `blaze-motiond` to connect even when started before Niri imports `NIRI_SOCKET`
+/// into systemd's user manager, and to reconnect automatically after Freeze-Guard restarts Niri.
+pub fn discover_niri_sockets_in(env_socket: Option<&str>, runtime_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(raw) = env_socket.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(PathBuf::from(raw));
+    }
+    let Some(dir) = runtime_dir else { return out };
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else { return out };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return out;
+    }
+    let owner_uid = dir_meta.uid();
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !(name_str.starts_with("niri.") && name_str.ends_with(".sock")) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != owner_uid {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        found.push((mtime, path));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in found {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn candidate_niri_sockets() -> Vec<PathBuf> {
+    let env_sock = std::env::var("NIRI_SOCKET").ok();
+    let rt_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    discover_niri_sockets_in(env_sock.as_deref(), rt_dir.as_deref())
+}
+
 /// Runs forever, reconnecting if Niri restarts. `on_event` gets parsed events;
 /// `on_disconnect` lets the caller drop stale window state.
 pub fn run(mut on_event: impl FnMut(NiriEvent), mut on_disconnect: impl FnMut()) {
     let mut warned = false;
     loop {
-        match std::env::var("NIRI_SOCKET") {
-            Ok(path) => match connect(&path) {
+        let candidates = candidate_niri_sockets();
+        if candidates.is_empty() {
+            if !warned {
+                eprintln!("niri: no NIRI_SOCKET or $XDG_RUNTIME_DIR/niri.*.sock found yet; waiting");
+                warned = true;
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        let mut connected = false;
+        let mut last_err = None;
+        for path in &candidates {
+            match connect(path) {
                 Ok(reader) => {
+                    connected = true;
                     warned = false;
-                    eprintln!("niri: event stream connected");
+                    eprintln!("niri: event stream connected ({})", path.display());
                     for line in reader.lines() {
                         let Ok(line) = line else { break };
                         if let Some(ev) = parse_event(&line) {
@@ -56,26 +116,24 @@ pub fn run(mut on_event: impl FnMut(NiriEvent), mut on_disconnect: impl FnMut())
                     }
                     eprintln!("niri: event stream closed");
                     on_disconnect();
+                    break;
                 }
                 Err(e) => {
-                    if !warned {
-                        eprintln!("niri: connect failed: {e}");
-                        warned = true;
-                    }
-                }
-            },
-            Err(_) => {
-                if !warned {
-                    eprintln!("niri: NIRI_SOCKET not set; game detection disabled until it appears");
-                    warned = true;
+                    last_err = Some((path.clone(), e));
                 }
             }
+        }
+        if !connected && !warned {
+            if let Some((p, e)) = last_err {
+                eprintln!("niri: connect failed ({}): {e}", p.display());
+            }
+            warned = true;
         }
         std::thread::sleep(Duration::from_secs(3));
     }
 }
 
-fn connect(path: &str) -> std::io::Result<BufReader<UnixStream>> {
+fn connect(path: &Path) -> std::io::Result<BufReader<UnixStream>> {
     let mut s = UnixStream::connect(path)?;
     s.write_all(b"\"EventStream\"\n")?;
     let mut r = BufReader::new(s);
@@ -90,6 +148,34 @@ fn connect(path: &str) -> std::io::Result<BufReader<UnixStream>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovers_runtime_niri_sockets_newest_first_and_skips_symlinks() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!("blaze-niri-sock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock_old = base.join("niri.wayland-1.100.sock");
+        let sock_new = base.join("niri.wayland-1.200.sock");
+        let regular = base.join("niri.wayland-1.fake.sock");
+        let link = base.join("niri.wayland-1.link.sock");
+        let _l1 = UnixListener::bind(&sock_old).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let _l2 = UnixListener::bind(&sock_new).unwrap();
+        std::fs::write(&regular, b"not a socket").unwrap();
+        std::os::unix::fs::symlink(&sock_new, &link).unwrap();
+
+        // Missing env var -> discovers newest real socket first, ignoring regular files and symlinks
+        let list = discover_niri_sockets_in(None, Some(&base));
+        assert_eq!(list, vec![sock_new.clone(), sock_old.clone()]);
+
+        // Stale env var -> kept first, followed by live discovered sockets for automatic fallback
+        let stale = base.join("niri.wayland-1.999.sock");
+        let list_with_stale = discover_niri_sockets_in(Some(stale.to_str().unwrap()), Some(&base));
+        assert_eq!(list_with_stale, vec![stale, sock_new, sock_old]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn parses_real_shaped_events() {
