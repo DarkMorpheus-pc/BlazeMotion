@@ -4,7 +4,7 @@ use crate::detect::GameProfile;
 use crate::buffer::BufferMode;
 use crate::gpu::{GpuConfig, GpuMode};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn config_dir() -> PathBuf {
     env_dir("XDG_CONFIG_HOME", ".config").join("blaze-motion")
@@ -374,13 +374,32 @@ fn write_private_text(path: &std::path::Path, body: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Write `~/.config/niri/blaze-motion.kdl` atomically (0600, symlink-safe) from `cfg.hotkeys`.
-pub fn install_niri_binds(cfg: &Config) -> Result<PathBuf, String> {
+/// Write `blaze-motion.kdl` atomically (0600, symlink-safe) for both SolarUI
+/// (`~/.config/solarui/blaze-motion.kdl` on BlazeOS) and standard Niri
+/// (`~/.config/niri/blaze-motion.kdl`), returning the primary path.
+pub fn install_niri_binds_into(
+    cfg: &Config,
+    xdg_config_root: &Path,
+    solarui_system_present: bool,
+) -> Result<PathBuf, String> {
     let kdl = niri_binds_kdl(cfg)?;
-    let dir = env_dir("XDG_CONFIG_HOME", ".config").join("niri");
-    let path = dir.join("blaze-motion.kdl");
-    write_private_text(&path, &kdl)?;
-    Ok(path)
+    let solarui_dir = xdg_config_root.join("solarui");
+    let niri_dir = xdg_config_root.join("niri");
+    let niri_path = niri_dir.join("blaze-motion.kdl");
+    write_private_text(&niri_path, &kdl)?;
+    if solarui_system_present || solarui_dir.is_dir() {
+        let solarui_path = solarui_dir.join("blaze-motion.kdl");
+        write_private_text(&solarui_path, &kdl)?;
+        return Ok(solarui_path);
+    }
+    Ok(niri_path)
+}
+
+/// Write `~/.config/solarui/blaze-motion.kdl` (when SolarUI is present) and
+/// `~/.config/niri/blaze-motion.kdl` atomically (0600, symlink-safe) from `cfg.hotkeys`.
+pub fn install_niri_binds(cfg: &Config) -> Result<PathBuf, String> {
+    let root = env_dir("XDG_CONFIG_HOME", ".config");
+    install_niri_binds_into(cfg, &root, Path::new("/etc/solarui/niri.kdl").exists())
 }
 
 #[cfg(test)]
@@ -429,12 +448,29 @@ app_ids = ["foo.exe"]
         )
         .unwrap();
         assert_eq!(c.replay_buffer_sec, 60);
-        assert_eq!(c.buffer_mode, BufferMode::Always);
+        assert_eq!(c.buffer_mode, BufferMode::InGame);
         assert!(c.audio.game && !c.audio.mic, "mic must default to off");
         assert!(Config::parse("[audio]\nmic = true").unwrap().audio.mic);
+        assert_eq!(Config::parse("buffer_mode = \"always\"").unwrap().buffer_mode, BufferMode::Always);
         assert_eq!(Config::parse("buffer_mode = \"in-game\"").unwrap().buffer_mode, BufferMode::InGame);
         assert_eq!(c.hotkeys.len(), 1);
         assert_eq!(c.games[0].name, "Foo");
+    }
+
+    #[test]
+    fn install_niri_binds_writes_solarui_and_niri_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "blaze-motion-binds-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("solarui")).unwrap();
+        let cfg = Config::default();
+        let primary = install_niri_binds_into(&cfg, &base, false).unwrap();
+        assert_eq!(primary, base.join("solarui/blaze-motion.kdl"));
+        assert!(base.join("solarui/blaze-motion.kdl").is_file());
+        assert!(base.join("niri/blaze-motion.kdl").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

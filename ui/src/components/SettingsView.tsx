@@ -200,7 +200,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     settings.hotkeys.find((h) => h.id === 'save-long-clip')?.combo ??
     'Shift+F8';
 
-  const bufferMode: DaemonBufferMode = daemonConfig?.buffer_mode ?? 'always';
+  const bufferMode: DaemonBufferMode = daemonConfig?.buffer_mode ?? 'in-game';
   const activeModeInfo =
     BUFFER_MODES.find((m) => m.id === bufferMode) ?? BUFFER_MODES[0];
 

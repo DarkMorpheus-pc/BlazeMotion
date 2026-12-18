@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BufferMode {
-    /// Record whenever Blaze Motion runs (desktop + games). Default.
-    #[default]
+    /// Record whenever Blaze Motion runs (desktop + games).
     Always,
-    /// Record only while a detected game is running.
+    /// Record only while a detected game is running (0% desktop CPU/GPU/tmpfs overhead). Default.
+    #[default]
     InGame,
     /// Record only between explicit `blazectl buffer on` / `off`.
     OnDemand,

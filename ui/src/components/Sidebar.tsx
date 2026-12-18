@@ -49,7 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const bufferFilledSec = daemonStatus?.buffer_filled_secs ?? 0;
   const bufferMB = Math.round(((daemonStatus?.buffer_bytes ?? 0) / (1024 * 1024)) * 10) / 10;
   const pendingBookmarksCount = daemonStatus?.pending_bookmarks ?? 0;
-  const bufferMode: DaemonBufferMode = daemonStatus?.buffer_mode ?? 'always';
+  const bufferMode: DaemonBufferMode = daemonStatus?.buffer_mode ?? 'in-game';
   const activeEnc = daemonStatus?.active_encoder;
 
   const saveHotkey =

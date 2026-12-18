@@ -706,7 +706,7 @@ export default function App() {
                     post_trigger_tail_sec: 0,
                     bitrate_kbps: 20_000,
                     fps: 60,
-                    buffer_mode: 'always',
+                    buffer_mode: 'in-game',
                     gpu: { mode: 'auto', device: null, codec: 'auto' },
                     audio: { game: true, mic: false },
                   },
