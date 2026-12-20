@@ -12,8 +12,8 @@
       {
         "label": "main",
         "title": "Blaze Motion — Capture the moment with Blaze!",
-        "width": 1360,
-        "height": 860,
+        "width": 1200,
+        "height": 740,
         "minWidth": 960,
         "minHeight": 640,
         "backgroundColor": "#131312",
@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; object-src 'none'; base-uri 'self'; img-src 'self' blazemedia: data: blob: https://*.steamstatic.com https://*.steampowered.com https://steamcdn-a.akamaihd.net; media-src 'self' blazemedia: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost;"
+      "csp": "default-src 'self'; object-src 'none'; base-uri 'self'; img-src 'self' blazemedia: data: blob: https://*.steamstatic.com https://*.steampowered.com https://steamcdn-a.akamaihd.net; media-src 'self' blazemedia: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost;"
     }
   },
   "bundle": {
