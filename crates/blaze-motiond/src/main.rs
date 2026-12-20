@@ -303,14 +303,19 @@ fn handle_request(state: &State, req: Request) -> Response {
                 old.hotkeys != next.hotkeys
             };
             if hotkeys_changed {
-                let _ = config::install_niri_binds(&next);
+                if config::install_niri_binds(&next).is_ok() {
+                    niri::reload_niri_config();
+                }
             }
             return Response::data(serde_json::to_value(&next).unwrap());
         }
         Request::InstallBinds => {
             let cfg = lock_state(state).cfg.clone();
             return match config::install_niri_binds(&cfg) {
-                Ok(path) => Response::data(serde_json::json!({ "path": path.to_string_lossy() })),
+                Ok(path) => {
+                    niri::reload_niri_config();
+                    Response::data(serde_json::json!({ "path": path.to_string_lossy() }))
+                }
                 Err(e) => Response::err(e),
             };
         }
@@ -478,6 +483,10 @@ fn main() {
         // Probe GPUs once at startup (never mid-game).
         let mut sh = lock_state(&state);
         let cfg = sh.cfg.clone();
+        if let Ok(kdl_path) = config::install_niri_binds(&cfg) {
+            let _ = kdl_path;
+            niri::reload_niri_config();
+        }
         sh.rec.probe(&cfg);
         request_reconcile(&sh, false);
     }

@@ -86,6 +86,20 @@ fn candidate_niri_sockets() -> Vec<PathBuf> {
     discover_niri_sockets_in(env_sock.as_deref(), rt_dir.as_deref())
 }
 
+/// Ask the active Niri compositor (if reachable) to reload its configuration file
+/// so updated `blaze-motion.kdl` hotkeys take effect immediately without relogin.
+pub fn reload_niri_config() {
+    use std::io::Write;
+    let Some(sock) = candidate_niri_sockets().into_iter().next() else {
+        return;
+    };
+    if let Ok(mut s) = UnixStream::connect(&sock) {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = s.write_all(b"{\"Action\":{\"LoadConfigFile\":{}}}\n");
+    }
+}
+
 /// Runs forever, reconnecting if Niri restarts. `on_event` gets parsed events;
 /// `on_disconnect` lets the caller drop stale window state.
 pub fn run(mut on_event: impl FnMut(NiriEvent), mut on_disconnect: impl FnMut()) {
