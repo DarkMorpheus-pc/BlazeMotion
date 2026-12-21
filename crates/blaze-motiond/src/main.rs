@@ -1,6 +1,7 @@
 mod capture;
 mod niri;
 mod screencast;
+mod sound;
 
 use blaze_core::audio;
 use blaze_core::clips;
@@ -21,6 +22,7 @@ const MAX_REQ_BYTES: u64 = 64 * 1024;
 
 struct Shared {
     on_demand: bool,
+    shutting_down: bool,
     cfg: Config,
     session: Session,
     subs: Vec<Sender<String>>,
@@ -79,17 +81,28 @@ fn handle_window(state: &State, w: WindowInfo) {
 }
 
 fn request_reconcile(sh: &Shared, restart: bool) {
+    if sh.shutting_down {
+        return;
+    }
     let _ = sh.sup_tx.send(restart);
 }
 
 fn on_helper_exit(state: &State, gen: u64, ok: bool) {
-    let delay = lock_state(state).rec.handle_exit(gen, ok);
+    let delay = {
+        let mut sh = lock_state(state);
+        if sh.shutting_down {
+            return;
+        }
+        sh.rec.handle_exit(gen, ok)
+    };
     if let Some(d) = delay {
         let st = state.clone();
         std::thread::spawn(move || {
             std::thread::sleep(d);
             let sh = lock_state(&st);
-            request_reconcile(&sh, false);
+            if !sh.shutting_down {
+                request_reconcile(&sh, false);
+            }
         });
     }
 }
@@ -144,18 +157,29 @@ fn status(sh: &Shared) -> Status {
 
 fn save_clip(state: &State, long: bool) -> Response {
     // Plan under the lock, do the slow I/O without it.
-    let plan = {
+    let (plan, sound_cue, osd_enabled) = {
         let mut sh = lock_state(state);
         let game = sh.session.current_game().map(|g| g.name.clone());
         let cfg = sh.cfg.clone();
-        sh.rec.plan_save(&cfg, long, game.as_deref())
+        (sh.rec.plan_save(&cfg, long, game.as_deref()), cfg.osd_sound_cue, cfg.osd_enabled)
     };
     let plan = match plan {
         Ok(p) => p,
-        Err(e) => return Response::err(e),
+        Err(e) => {
+            if sound_cue {
+                sound::play(sound::Cue::Error);
+            }
+            return Response::err(e);
+        }
     };
     match capture::execute_save(plan) {
         Ok(c) => {
+            if sound_cue {
+                sound::play(sound::Cue::ClipSaved);
+            }
+            if osd_enabled {
+                sound::notify_clip_saved(c.duration_secs, long);
+            }
             let mut sh = lock_state(state);
             eprintln!("clip saved: {} ({}s)", c.path, c.duration_secs);
             broadcast(
@@ -172,7 +196,12 @@ fn save_clip(state: &State, long: bool) -> Response {
                 "duration_secs": c.duration_secs,
             }))
         }
-        Err(e) => Response::err(e),
+        Err(e) => {
+            if sound_cue {
+                sound::play(sound::Cue::Error);
+            }
+            Response::err(e)
+        }
     }
 }
 
@@ -289,6 +318,25 @@ fn handle_request(state: &State, req: Request) -> Response {
             };
         }
         Request::ExportClip { id, preset } => return export_clip(state, id, preset),
+        Request::TestSound => {
+            sound::play(sound::Cue::ClipSaved);
+            return Response::ok();
+        }
+        Request::Bookmark => {
+            let (res, sound_cue) = {
+                let mut sh = lock_state(state);
+                (sh.rec.add_bookmark(), sh.cfg.osd_sound_cue)
+            };
+            return match res {
+                Ok(()) => {
+                    if sound_cue {
+                        sound::play(sound::Cue::Bookmark);
+                    }
+                    Response::ok()
+                }
+                Err(e) => Response::err(e),
+            };
+        }
         Request::SetConfig { config: next } => {
             // Validate and persist config.toml completely off the daemon mutex.
             if let Err(e) = next.save() {
@@ -335,10 +383,13 @@ fn handle_request(state: &State, req: Request) -> Response {
     match req {
         Request::Ping => Response::ok(),
         Request::Status => Response::data(serde_json::to_value(status(&sh)).unwrap()),
-        Request::Bookmark => match sh.rec.add_bookmark() {
-            Ok(()) => Response::ok(),
-            Err(e) => Response::err(e),
-        },
+        Request::Shutdown => {
+            eprintln!("blaze-motiond: shutdown requested, stopping capture helper");
+            sh.shutting_down = true;
+            sh.rec.stop();
+            let _ = std::fs::remove_file(config::socket_path());
+            Response::ok()
+        }
         Request::Buffer { on } => {
             if sh.cfg.buffer_mode != blaze_core::buffer::BufferMode::OnDemand {
                 return Response::err("buffer on/off only applies when buffer_mode = \"on-demand\"");
@@ -359,6 +410,8 @@ fn handle_request(state: &State, req: Request) -> Response {
         Request::Subscribe => Response::err("subscribe handled by connection loop"),
         // handled above
         Request::SaveClip { .. }
+        | Request::Bookmark
+        | Request::TestSound
         | Request::GetGpus { .. }
         | Request::ListClips
         | Request::UpdateClip { .. }
@@ -409,9 +462,13 @@ fn serve(state: State, stream: UnixStream) {
             }
             return;
         }
+        let is_shutdown = req == Request::Shutdown;
         let resp = handle_request(&state, req);
-        if writeln!(out, "{}", serde_json::to_string(&resp).unwrap()).is_err() {
-            return;
+        let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap());
+        let _ = out.flush();
+        if is_shutdown {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::process::exit(0);
         }
     }
 }
@@ -457,6 +514,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if args.iter().any(|a| a == "--autostart") && cfg.stop_on_window_close {
+        eprintln!("blaze-motiond: stop_on_window_close=true; skipping background autostart (will run when Blaze Motion opens)");
+        std::process::exit(0);
+    }
     let listener = match bind_socket() {
         Ok(l) => l,
         Err(e) => {
@@ -472,6 +533,7 @@ fn main() {
     let (sup_tx, sup_rx) = channel::<bool>();
     let state: State = Arc::new(Mutex::new(Shared {
         on_demand: false,
+        shutting_down: false,
         cfg,
         session,
         subs: Vec::new(),
@@ -502,6 +564,10 @@ fn main() {
                 }
                 let spec = {
                     let mut sh = lock_state(&sup_state);
+                    if sh.shutting_down {
+                        sh.rec.stop();
+                        break;
+                    }
                     let wanted =
                         blaze_core::buffer::buffer_wanted(sh.cfg.buffer_mode, sh.session.in_game(), sh.on_demand);
                     let cfg_copy = sh.cfg.clone();
@@ -510,9 +576,15 @@ fn main() {
                 if let Some(spec) = spec {
                     let res = capture::spawn_helper_off_lock(&spec);
                     let st = sup_state.clone();
-                    lock_state(&sup_state)
-                        .rec
-                        .commit_start(res, move |gen, ok| on_helper_exit(&st, gen, ok));
+                    let mut sh = lock_state(&sup_state);
+                    if sh.shutting_down {
+                        if let Ok(mut started) = res {
+                            unsafe { libc::kill(started.pid as i32, libc::SIGTERM) };
+                            let _ = started.child.wait();
+                        }
+                        break;
+                    }
+                    sh.rec.commit_start(res, move |gen, ok| on_helper_exit(&st, gen, ok));
                 }
             }
         })

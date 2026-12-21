@@ -306,6 +306,7 @@ impl Recorder {
         }
         if restart && self.pid.is_some() {
             self.stop();
+            self.wanted = true;
             self.crash_looped = false;
             self.restarts = 0;
         }
@@ -370,9 +371,17 @@ impl Recorder {
     }
 
     pub fn stop(&mut self) {
+        self.wanted = false;
+        self.gen = self.gen.wrapping_add(1); // cancel any in-flight off-lock spawn or stale exit report
         if let Some(pid) = self.pid.take() {
-            self.gen += 1; // the waiter's exit report is now stale
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            // Give blaze-capture a brief window to flush/exit cleanly before teardown completes.
+            for _ in 0..20 {
+                if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
             eprintln!("capture: helper stopped");
         }
         self.screencast = None;
@@ -577,4 +586,36 @@ pub fn execute_save(plan: SavePlan) -> Result<SavedClip, String> {
         path: mp4.to_string_lossy().into_owned(),
         duration_secs: duration,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_cancels_inflight_and_restart_preserves_wanted() {
+        let cfg = Config::default();
+        let mut rec = Recorder::new(&cfg);
+        rec.chosen = Some(Ok(Chosen {
+            connector: "eDP-1".into(),
+            render_node: "/dev/dri/renderD128".into(),
+            encoder: "hevc_vaapi".into(),
+            gpu_id: "0000:00:02.0".into(),
+            zero_copy: true,
+        }));
+        let spec1 = rec.prepare_reconcile(true, false, &cfg).expect("initial start spec");
+        assert!(rec.wanted);
+        let gen1 = spec1.gen;
+
+        // Shutdown/stop while spawn is in-flight (pid still None) must bump gen and clear wanted.
+        rec.stop();
+        assert!(!rec.wanted);
+        assert_ne!(rec.gen, gen1);
+
+        // Simulate active recording followed by config-change restart: wanted must stay true!
+        rec.pid = Some(999_999_999); // non-existent PID; kill(SIGTERM) returns ESRCH harmlessly
+        let spec2 = rec.prepare_reconcile(true, true, &cfg).expect("restart start spec");
+        assert!(rec.wanted, "prepare_reconcile(true, true) must preserve wanted=true after stop()");
+        assert!(spec2.gen > gen1);
+    }
 }

@@ -132,6 +132,7 @@ export interface RecorderSettings {
   osdEnabled: boolean;
   osdCorner: OsdCorner;
   osdSoundCue: boolean;
+  stopOnWindowClose: boolean;
   hotkeys: HotkeyBinding[];
 }
 

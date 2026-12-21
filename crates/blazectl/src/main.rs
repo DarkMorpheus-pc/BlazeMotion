@@ -15,6 +15,8 @@ fn usage() -> ExitCode {
         "usage: blazectl <command>\n\
          \x20 save-clip [--long]\n\
          \x20 bookmark\n\
+         \x20 test-sound                 play clip-saved audio cue\n\
+         \x20 shutdown                   stop capture and exit daemon\n\
          \x20 buffer on|off              (buffer_mode = on-demand)\n\
          \x20 status\n\
          \x20 ack-sync\n\
@@ -76,6 +78,8 @@ fn main() -> ExitCode {
         ["save-clip"] => simple(Request::SaveClip { long: false }),
         ["save-clip", "--long"] => simple(Request::SaveClip { long: true }),
         ["bookmark"] => simple(Request::Bookmark),
+        ["test-sound"] => simple(Request::TestSound),
+        ["shutdown"] => simple(Request::Shutdown),
         ["buffer", "on"] => simple(Request::Buffer { on: true }),
         ["buffer", "off"] => simple(Request::Buffer { on: false }),
         ["status"] => simple(Request::Status),

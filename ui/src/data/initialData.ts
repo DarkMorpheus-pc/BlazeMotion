@@ -366,6 +366,7 @@ export const INITIAL_SETTINGS: RecorderSettings = {
   osdEnabled: true,
   osdCorner: 'bottom-right',
   osdSoundCue: true,
+  stopOnWindowClose: true,
   hotkeys: [
     {
       id: 'save-clip',

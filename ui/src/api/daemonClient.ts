@@ -79,6 +79,7 @@ export interface DaemonConfig {
   osd_enabled: boolean;
   osd_corner: OsdCorner;
   osd_sound_cue: boolean;
+  stop_on_window_close: boolean;
   hotkeys: DaemonHotkey[];
   gpu: {
     mode: DaemonGpuMode;
@@ -284,6 +285,8 @@ export const daemonClient = {
   saveClip: (long = false) =>
     rpc<{ id: string; path: string; duration_secs: number }>({ cmd: 'save_clip', long }),
   addBookmark: () => rpc<void>({ cmd: 'bookmark' }),
+  testSound: () => rpc<void>({ cmd: 'test_sound' }),
+  shutdownDaemon: () => rpc<void>({ cmd: 'shutdown' }),
   setBufferOn: (on: boolean) => rpc<void>({ cmd: 'buffer', on }),
   ackSync: () => rpc<void>({ cmd: 'ack_sync' }),
   listAudioNodes: () => rpc<{ nodes: DaemonAudioNode[] }>({ cmd: 'list_audio_nodes' }),
@@ -552,6 +555,7 @@ export function daemonConfigToSettings(
     osdEnabled: cfg.osd_enabled,
     osdCorner: cfg.osd_corner,
     osdSoundCue: cfg.osd_sound_cue,
+    stopOnWindowClose: cfg.stop_on_window_close ?? true,
     hotkeys,
   };
 }

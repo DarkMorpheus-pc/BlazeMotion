@@ -406,9 +406,16 @@ pub(crate) fn serve_media_from_dir(dir: &Path, req: &HttpRequest<Vec<u8>>) -> Ht
     }
 }
 
+fn shutdown_daemon_if_configured() {
+    let should_stop = Config::load().map(|c| c.stop_on_window_close).unwrap_or(true);
+    if should_stop {
+        let _ = call_daemon_sync(&json!({ "cmd": "shutdown" }));
+    }
+}
+
 fn main() {
     ensure_daemon_running();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("blazemedia", |_ctx, req, responder| {
             tauri::async_runtime::spawn_blocking(move || {
                 let dir = clips_dir_cached();
@@ -426,8 +433,14 @@ fn main() {
             spawn_event_bridge(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Blaze Motion desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Blaze Motion desktop application");
+
+    app.run(|_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            shutdown_daemon_if_configured();
+        }
+    });
 }
 
 #[cfg(test)]

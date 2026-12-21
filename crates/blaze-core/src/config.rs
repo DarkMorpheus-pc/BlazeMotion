@@ -103,6 +103,9 @@ pub struct Config {
     pub osd_enabled: bool,
     pub osd_corner: String,
     pub osd_sound_cue: bool,
+    /// When true (default), closing the Blaze Motion UI stops `blaze-capture` and `blaze-motiond`
+    /// completely for 0% background CPU/GPU/RAM/Mic/Screen overhead on older PCs.
+    pub stop_on_window_close: bool,
     pub hotkeys: Vec<Hotkey>,
     pub gpu: GpuConfig,
     pub buffer_mode: BufferMode,
@@ -125,6 +128,7 @@ impl Default for Config {
             osd_enabled: true,
             osd_corner: "top-right".into(),
             osd_sound_cue: true,
+            stop_on_window_close: true,
             hotkeys: vec![
                 Hotkey { action: Action::SaveClip, combo: "F8".into() },
                 Hotkey { action: Action::SaveLongClip, combo: "SHIFT+F8".into() },

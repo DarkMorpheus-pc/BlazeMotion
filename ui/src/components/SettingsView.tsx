@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Check, Copy, Cpu, Download, RefreshCw } from 'lucide-react';
+import { ArrowRight, Check, Copy, Cpu, Download, Power, RefreshCw, Volume2 } from 'lucide-react';
 import {
   DaemonBufferMode,
   DaemonCodecPref,
@@ -33,6 +33,7 @@ interface SettingsViewProps {
   onUpdateDaemonConfig: (patch: Partial<DaemonConfig>) => void;
   onUpdateHotkey: (id: HotkeyBinding['id'], newCombo: string) => void;
   onInstallNiriBinds: () => void;
+  onTestSoundCue: () => void;
   onRefreshGpus: () => void;
   onResetDefaults: () => void;
   onQuickSaveBuffer: (long?: boolean) => void;
@@ -89,6 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateDaemonConfig,
   onUpdateHotkey,
   onInstallNiriBinds,
+  onTestSoundCue,
   onRefreshGpus,
   onResetDefaults,
   onQuickSaveBuffer,
@@ -907,6 +909,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   }`}
                 >
                   {settings.autoDeleteOldest ? 'Açık' : 'Kapalı'}
+                </button>
+              </div>
+            </div>
+
+            {/* Background Lifecycle & Audio Feedback Controls */}
+            <div className="pt-4 border-t border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#F4F1EC]">
+                    <Power className="w-3.5 h-3.5 text-[#DE836C] shrink-0" strokeWidth={1.6} />
+                    <span>Pencere kapanınca tam kapat</span>
+                  </div>
+                  <p className="text-[11px] text-[#75706A] mt-0.5">
+                    Açıkken Blaze Motion penceresi kapatıldığında ekran/mikrofon yakalama ve arka plan servisi tamamen durdurulur (eski bilgisayarlarda sıfır yük).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!daemonOnline}
+                  aria-label="Pencere kapanınca yakalama ve arka plan servisini tamamen kapat"
+                  aria-checked={settings.stopOnWindowClose}
+                  onClick={() =>
+                    onUpdateSettings({ stopOnWindowClose: !settings.stopOnWindowClose })
+                  }
+                  className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                    settings.stopOnWindowClose
+                      ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                      : 'bg-[#131312] border-white/[0.08] text-[#75706A]'
+                  }`}
+                >
+                  {settings.stopOnWindowClose ? 'Açık' : 'Arka Planda Tut'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/[0.05]">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-[#F4F1EC]">
+                    <Volume2 className="w-3.5 h-3.5 text-[#DE836C] shrink-0" strokeWidth={1.6} />
+                    <span>Klip kayıt ses efekti</span>
+                  </div>
+                  <p className="text-[11px] text-[#75706A] mt-0.5">
+                    Kısayola basıldığında klibin başarıyla kaydedildiğini kristal ses efektiyle bildirir.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!daemonOnline}
+                    onClick={onTestSoundCue}
+                    className="h-8 px-2.5 rounded-lg bg-[#222120] hover:bg-[#292826] disabled:opacity-40 border border-white/[0.08] text-xs font-medium text-[#F4F1EC] whitespace-nowrap"
+                  >
+                    Test Sesi Çal
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!daemonOnline}
+                    aria-label="Klip kaydedildiğinde ses efekti çal"
+                    aria-checked={settings.osdSoundCue}
+                    onClick={() =>
+                      onUpdateSettings({ osdSoundCue: !settings.osdSoundCue })
+                    }
+                    className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 whitespace-nowrap disabled:opacity-40 ${
+                      settings.osdSoundCue
+                        ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                        : 'bg-[#131312] border-white/[0.08] text-[#75706A]'
+                    }`}
+                  >
+                    {settings.osdSoundCue ? 'Açık' : 'Kapalı'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.05]">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[#F4F1EC]">
+                    Masaüstü bildirim onayı (OSD)
+                  </div>
+                  <p className="text-[11px] text-[#75706A] mt-0.5">
+                    Klip kaydedildiğinde SolarUI bildirim alanında kısa onay gösterir.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={!daemonOnline}
+                  aria-label="Klip kaydedildiğinde masaüstü bildirimi göster"
+                  aria-checked={settings.osdEnabled}
+                  onClick={() =>
+                    onUpdateSettings({ osdEnabled: !settings.osdEnabled })
+                  }
+                  className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                    settings.osdEnabled
+                      ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                      : 'bg-[#131312] border-white/[0.08] text-[#75706A]'
+                  }`}
+                >
+                  {settings.osdEnabled ? 'Açık' : 'Kapalı'}
                 </button>
               </div>
             </div>

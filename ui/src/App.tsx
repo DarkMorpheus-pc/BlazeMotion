@@ -320,6 +320,8 @@ export default function App() {
         osd_enabled: patch.osdEnabled ?? daemonConfig.osd_enabled,
         osd_corner: patch.osdCorner ?? daemonConfig.osd_corner,
         osd_sound_cue: patch.osdSoundCue ?? daemonConfig.osd_sound_cue,
+        stop_on_window_close:
+          patch.stopOnWindowClose ?? daemonConfig.stop_on_window_close ?? true,
       };
       saveDaemonConfig(next);
     },
@@ -388,6 +390,15 @@ export default function App() {
     },
     [refreshLibrary, refreshStatus, showToast]
   );
+
+  const handleTestSoundCue = useCallback(async () => {
+    try {
+      await daemonClient.testSound();
+      showToast('Kayıt ses efekti çalındı', 'Klip alındığında bu onay sesi duyulur');
+    } catch (err) {
+      showToast('Ses efekti çalınamadı', String((err as Error)?.message ?? err));
+    }
+  }, [showToast]);
 
   const handleAddLiveBookmark = useCallback(async () => {
     try {
@@ -695,6 +706,7 @@ export default function App() {
               onUpdateDaemonConfig={handleUpdateDaemonConfig}
               onUpdateHotkey={handleUpdateHotkey}
               onInstallNiriBinds={handleInstallNiriBinds}
+              onTestSoundCue={handleTestSoundCue}
               onRefreshGpus={handleRefreshGpus}
               onResetDefaults={() => {
                 if (!daemonConfig) return;
@@ -707,6 +719,9 @@ export default function App() {
                     bitrate_kbps: 20_000,
                     fps: 60,
                     buffer_mode: 'in-game',
+                    osd_enabled: true,
+                    osd_sound_cue: true,
+                    stop_on_window_close: true,
                     gpu: { mode: 'auto', device: null, codec: 'auto' },
                     audio: { game: true, mic: false },
                   },

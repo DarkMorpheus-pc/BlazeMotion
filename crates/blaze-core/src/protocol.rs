@@ -24,6 +24,10 @@ pub enum Request {
     AckSync,
     /// Keep the connection open and stream `Event`s.
     Subscribe,
+    /// Play a crisp audio confirmation chime (respects PipeWire/PulseAudio).
+    TestSound,
+    /// Cleanly stop capture helper + ScreenCast portal and shut down `blaze-motiond`.
+    Shutdown,
     // ---- Settings & system
     GetConfig,
     SetConfig { config: Config },
@@ -121,6 +125,8 @@ mod tests {
         assert_eq!(r, Request::GetGpus { refresh: false });
         let r: Request = serde_json::from_str(r#"{"cmd":"export_clip","id":"clip_1","preset":"discord-10"}"#).unwrap();
         assert_eq!(r, Request::ExportClip { id: "clip_1".into(), preset: ExportPresetId::Discord10 });
+        assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"test_sound"}"#).unwrap(), Request::TestSound);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"shutdown"}"#).unwrap(), Request::Shutdown);
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"nope"}"#).is_err());
     }
 }
