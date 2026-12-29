@@ -55,7 +55,7 @@ fn sw_format(fourcc: u32) -> Result<Pix, String> {
 }
 
 fn err_str(code: i32) -> String {
-    let mut buf = [0i8; 128];
+    let mut buf = [0 as std::ffi::c_char; 128];
     unsafe { ff::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
     let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
     format!("{} ({code})", s.to_string_lossy())
