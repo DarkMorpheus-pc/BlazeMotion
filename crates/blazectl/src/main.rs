@@ -1,7 +1,8 @@
 //! Thin client for blaze-motiond. Used by Niri keybinds and scripts.
 //!
-//! Exit codes: 0 ok, 1 daemon returned an error, 3 daemon not running.
-//! When Blaze Motion is closed the bind is a silent no-op (exit 3).
+//! Exit codes: 0 ok, 1 daemon returned an error, 3 daemon not running
+//! (hotkey/action commands exit 3 silently when Blaze Motion is closed;
+//! `blazectl status` prints structured JSON and exits 0 unless `--exit-code` is passed).
 
 use blaze_core::config::{self, Config};
 use blaze_core::export::ExportPresetId;
@@ -18,7 +19,7 @@ fn usage() -> ExitCode {
          \x20 test-sound                 play clip-saved audio cue\n\
          \x20 shutdown                   stop capture and exit daemon\n\
          \x20 buffer on|off              (buffer_mode = on-demand)\n\
-         \x20 status [--json|--exit-code]\n\
+         \x20 status [--json] [--exit-code]\n\
          \x20 ack-sync\n\
          \x20 events                     stream game/clip events (JSON lines)\n\
          \x20 clips                      list saved clips and folders\n\
@@ -82,36 +83,57 @@ fn stopped_status_json(socket: &str, stop_on_window_close: bool) -> serde_json::
     })
 }
 
-fn status_cmd(strict_exit: bool) -> ExitCode {
-    match call(&Request::Status) {
-        Ok((Response::Ok { data }, _)) => {
-            if let Some(d) = data {
-                println!("{}", serde_json::to_string_pretty(&d).unwrap());
-            }
-            ExitCode::SUCCESS
+fn parse_status_args(args: &[&str]) -> Option<bool> {
+    if args.first().copied() != Some("status") {
+        return None;
+    }
+    let mut strict_exit = false;
+    for &flag in &args[1..] {
+        match flag {
+            "--json" => {}
+            "--exit-code" => strict_exit = true,
+            _ => return None,
         }
+    }
+    Some(strict_exit)
+}
+
+fn format_status_result(
+    reply: Result<(Response, Option<BufReader<UnixStream>>), ExitCode>,
+    sock: &str,
+    stop_on_window_close: bool,
+    strict_exit: bool,
+) -> (ExitCode, Option<String>) {
+    match reply {
+        Ok((Response::Ok { data }, _)) => (
+            ExitCode::SUCCESS,
+            data.map(|d| serde_json::to_string_pretty(&d).unwrap()),
+        ),
         Ok((Response::Error { message }, _)) => {
             eprintln!("error: {message}");
-            ExitCode::from(1)
+            (ExitCode::from(1), None)
         }
         Err(code) if code == ExitCode::from(3) => {
-            let stop_on_window_close = Config::load()
-                .map(|c| c.stop_on_window_close)
-                .unwrap_or(true);
-            let sock = config::socket_path().display().to_string();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&stopped_status_json(&sock, stop_on_window_close))
-                    .unwrap()
-            );
-            if strict_exit {
-                code
-            } else {
-                ExitCode::SUCCESS
-            }
+            let body = serde_json::to_string_pretty(&stopped_status_json(sock, stop_on_window_close))
+                .unwrap();
+            let exit = if strict_exit { code } else { ExitCode::SUCCESS };
+            (exit, Some(body))
         }
-        Err(code) => code,
+        Err(code) => (code, None),
     }
+}
+
+fn status_cmd(strict_exit: bool) -> ExitCode {
+    let stop_on_window_close = Config::load()
+        .map(|c| c.stop_on_window_close)
+        .unwrap_or(true);
+    let sock = config::socket_path().display().to_string();
+    let reply = call(&Request::Status).map(|(r, reader)| (r, Some(reader)));
+    let (exit, out) = format_status_result(reply, &sock, stop_on_window_close, strict_exit);
+    if let Some(text) = out {
+        println!("{text}");
+    }
+    exit
 }
 
 fn main() -> ExitCode {
@@ -124,8 +146,12 @@ fn main() -> ExitCode {
         ["shutdown"] => simple(Request::Shutdown),
         ["buffer", "on"] => simple(Request::Buffer { on: true }),
         ["buffer", "off"] => simple(Request::Buffer { on: false }),
-        ["status"] | ["status", "--json"] => status_cmd(false),
-        ["status", "--exit-code"] => status_cmd(true),
+        args_slice if matches!(args_slice.first().copied(), Some("status")) => {
+            match parse_status_args(args_slice) {
+                Some(strict_exit) => status_cmd(strict_exit),
+                None => usage(),
+            }
+        }
         ["ack-sync"] => simple(Request::AckSync),
         ["clips"] => simple(Request::ListClips),
         ["delete-clip", id] => simple(Request::DeleteClip { id: (*id).into() }),
@@ -223,7 +249,8 @@ fn gpus(force: bool) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::stopped_status_json;
+    use super::{format_status_result, parse_status_args, stopped_status_json};
+    use std::process::ExitCode;
 
     #[test]
     fn stopped_status_json_has_expected_fields() {
@@ -232,5 +259,46 @@ mod tests {
         assert_eq!(v["state"], "stopped");
         assert_eq!(v["socket"], "/run/user/1000/blaze-motion.sock");
         assert_eq!(v["stop_on_window_close"], true);
+    }
+
+    #[test]
+    fn parse_status_args_accepts_json_and_exit_code_in_any_order() {
+        assert_eq!(parse_status_args(&["status"]), Some(false));
+        assert_eq!(parse_status_args(&["status", "--json"]), Some(false));
+        assert_eq!(parse_status_args(&["status", "--exit-code"]), Some(true));
+        assert_eq!(
+            parse_status_args(&["status", "--json", "--exit-code"]),
+            Some(true)
+        );
+        assert_eq!(
+            parse_status_args(&["status", "--exit-code", "--json"]),
+            Some(true)
+        );
+        assert_eq!(parse_status_args(&["status", "--bogus"]), None);
+    }
+
+    #[test]
+    fn stopped_status_exit_codes_match_strict_flag() {
+        let (exit_default, out_default) = format_status_result(
+            Err(ExitCode::from(3)),
+            "/run/user/1000/blaze-motion.sock",
+            true,
+            false,
+        );
+        assert_eq!(exit_default, ExitCode::SUCCESS);
+        let parsed: serde_json::Value = serde_json::from_str(out_default.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["running"], false);
+        assert_eq!(parsed["state"], "stopped");
+
+        let (exit_strict, out_strict) = format_status_result(
+            Err(ExitCode::from(3)),
+            "/run/user/1000/blaze-motion.sock",
+            false,
+            true,
+        );
+        assert_eq!(exit_strict, ExitCode::from(3));
+        let parsed_strict: serde_json::Value =
+            serde_json::from_str(out_strict.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_strict["stop_on_window_close"], false);
     }
 }
