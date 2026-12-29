@@ -17,7 +17,7 @@ pub struct ScreenCast {
 }
 
 impl ScreenCast {
-    pub fn start(connector: &str) -> Result<ScreenCast, String> {
+    pub fn start(connector: &str, show_cursor: bool) -> Result<ScreenCast, String> {
         let e = |c: &str, err: zbus::Error| format!("screencast {c}: {err}");
         let conn = Connection::session().map_err(|x| e("connect", x))?;
         let sc = Proxy::new(&conn, NS, "/org/gnome/Mutter/ScreenCast", NS).map_err(|x| e("proxy", x))?;
@@ -25,7 +25,7 @@ impl ScreenCast {
         let sess_path: OwnedObjectPath = sc.call("CreateSession", &(opts,)).map_err(|x| e("CreateSession", x))?;
         let session = Proxy::new(&conn, NS, sess_path.clone(), format!("{NS}.Session")).map_err(|x| e("session proxy", x))?;
         let mut props: HashMap<&str, Value> = HashMap::new();
-        props.insert("cursor-mode", Value::U32(1)); // embedded cursor
+        props.insert("cursor-mode", Value::U32(if show_cursor { 1 } else { 0 })); // 1=embedded, 0=hidden
         let stream_path: OwnedObjectPath =
             session.call("RecordMonitor", &(connector, props)).map_err(|x| e("RecordMonitor", x))?;
         let stream = Proxy::new(&conn, NS, stream_path, format!("{NS}.Stream")).map_err(|x| e("stream proxy", x))?;

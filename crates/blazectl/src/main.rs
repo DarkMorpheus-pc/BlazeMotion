@@ -18,7 +18,7 @@ fn usage() -> ExitCode {
          \x20 test-sound                 play clip-saved audio cue\n\
          \x20 shutdown                   stop capture and exit daemon\n\
          \x20 buffer on|off              (buffer_mode = on-demand)\n\
-         \x20 status\n\
+         \x20 status [--json|--exit-code]\n\
          \x20 ack-sync\n\
          \x20 events                     stream game/clip events (JSON lines)\n\
          \x20 clips                      list saved clips and folders\n\
@@ -26,6 +26,7 @@ fn usage() -> ExitCode {
          \x20 create-folder <name>\n\
          \x20 config [--toml]            show active daemon config\n\
          \x20 audio-nodes                list live PipeWire audio nodes\n\
+         \x20 displays                   list connected DRM monitors\n\
          \x20 export <id> <preset>       discord-10 | discord-25 | shorts-vertical | lossless-mkv\n\
          \x20 install-binds              write SolarUI & Niri blaze-motion.kdl\n\
          \x20 print-binds\n\
@@ -72,6 +73,47 @@ fn simple(req: Request) -> ExitCode {
     }
 }
 
+fn stopped_status_json(socket: &str, stop_on_window_close: bool) -> serde_json::Value {
+    serde_json::json!({
+        "running": false,
+        "state": "stopped",
+        "socket": socket,
+        "stop_on_window_close": stop_on_window_close,
+    })
+}
+
+fn status_cmd(strict_exit: bool) -> ExitCode {
+    match call(&Request::Status) {
+        Ok((Response::Ok { data }, _)) => {
+            if let Some(d) = data {
+                println!("{}", serde_json::to_string_pretty(&d).unwrap());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((Response::Error { message }, _)) => {
+            eprintln!("error: {message}");
+            ExitCode::from(1)
+        }
+        Err(code) if code == ExitCode::from(3) => {
+            let stop_on_window_close = Config::load()
+                .map(|c| c.stop_on_window_close)
+                .unwrap_or(true);
+            let sock = config::socket_path().display().to_string();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&stopped_status_json(&sock, stop_on_window_close))
+                    .unwrap()
+            );
+            if strict_exit {
+                code
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(code) => code,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -82,7 +124,8 @@ fn main() -> ExitCode {
         ["shutdown"] => simple(Request::Shutdown),
         ["buffer", "on"] => simple(Request::Buffer { on: true }),
         ["buffer", "off"] => simple(Request::Buffer { on: false }),
-        ["status"] => simple(Request::Status),
+        ["status"] | ["status", "--json"] => status_cmd(false),
+        ["status", "--exit-code"] => status_cmd(true),
         ["ack-sync"] => simple(Request::AckSync),
         ["clips"] => simple(Request::ListClips),
         ["delete-clip", id] => simple(Request::DeleteClip { id: (*id).into() }),
@@ -90,6 +133,7 @@ fn main() -> ExitCode {
         ["config"] => simple(Request::GetConfig),
         ["config", "--toml"] => simple(Request::GetConfigToml),
         ["audio-nodes"] => simple(Request::ListAudioNodes),
+        ["displays"] => simple(Request::ListDisplays),
         ["export", id, preset] => {
             let parsed: Result<ExportPresetId, _> = serde_json::from_str(&format!("\"{preset}\""));
             match parsed {
@@ -175,4 +219,18 @@ fn gpus(force: bool) -> ExitCode {
     let out = serde_json::json!({ "context": ctx, "gpus": cands, "selection": sel });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stopped_status_json;
+
+    #[test]
+    fn stopped_status_json_has_expected_fields() {
+        let v = stopped_status_json("/run/user/1000/blaze-motion.sock", true);
+        assert_eq!(v["running"], false);
+        assert_eq!(v["state"], "stopped");
+        assert_eq!(v["socket"], "/run/user/1000/blaze-motion.sock");
+        assert_eq!(v["stop_on_window_close"], true);
+    }
 }

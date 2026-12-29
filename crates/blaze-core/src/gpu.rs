@@ -186,13 +186,31 @@ pub fn enumerate(root: &Path) -> Vec<Gpu> {
     gpus
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayOutput {
+    pub connector: String,
+    pub gpu_id: String,
+    pub resolution: Option<String>,
+}
+
 /// `(gpu_id, connector)` for every connected output, e.g. `("0000:00:02.0", "eDP-1")`.
 /// Niri output names are the DRM connector names.
 pub fn connected_connectors(root: &Path) -> Vec<(String, String)> {
+    enumerate_displays(root)
+        .into_iter()
+        .map(|d| (d.gpu_id, d.connector))
+        .collect()
+}
+
+/// Discover every connected DRM display with its owning GPU PCI slot and preferred/native mode.
+pub fn enumerate_displays(root: &Path) -> Vec<DisplayOutput> {
     let drm = root.join("class/drm");
     let Ok(rd) = fs::read_dir(&drm) else { return Vec::new() };
     let mut out = Vec::new();
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     for n in names {
         let Some((card, conn)) = n.split_once('-') else { continue };
@@ -200,9 +218,15 @@ pub fn connected_connectors(root: &Path) -> Vec<(String, String)> {
             continue;
         }
         let Ok(real) = fs::canonicalize(drm.join(card).join("device")) else { continue };
-        if let Some(id) = real.file_name() {
-            out.push((id.to_string_lossy().into_owned(), conn.to_string()));
-        }
+        let Some(id) = real.file_name() else { continue };
+        let resolution = fs::read_to_string(drm.join(&n).join("modes"))
+            .ok()
+            .and_then(|s| s.lines().next().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+        out.push(DisplayOutput {
+            connector: conn.to_string(),
+            gpu_id: id.to_string_lossy().into_owned(),
+            resolution,
+        });
     }
     out
 }
@@ -651,6 +675,7 @@ mod tests {
         w("devices/pci0000:00/0000:00:02.0/boot_vga", "1\n");
         mk("class/drm/card0-eDP-1");
         w("class/drm/card0-eDP-1/status", "connected\n");
+        w("class/drm/card0-eDP-1/modes", "1920x1080\n1280x720\n");
         mk("class/drm/card1-DP-1");
         w("class/drm/card1-DP-1/status", "disconnected\n");
         symlink(root.join("devices/pci0000:00/0000:00:02.0"), {
@@ -669,6 +694,11 @@ mod tests {
 
         let g = enumerate(&root);
         assert_eq!(connected_connectors(&root), vec![("0000:00:02.0".to_string(), "eDP-1".to_string())]);
+        let disp = enumerate_displays(&root);
+        assert_eq!(disp.len(), 1);
+        assert_eq!(disp[0].connector, "eDP-1");
+        assert_eq!(disp[0].gpu_id, "0000:00:02.0");
+        assert_eq!(disp[0].resolution.as_deref(), Some("1920x1080"));
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].id, "0000:00:02.0");
         assert_eq!(g[0].kind, GpuKind::Integrated);

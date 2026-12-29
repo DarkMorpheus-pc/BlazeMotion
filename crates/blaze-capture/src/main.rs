@@ -3,6 +3,7 @@
 extern crate ffmpeg_sys_next;
 mod encoder;
 
+use blaze_core::config::OutputResolution;
 use blaze_core::ring::Ring;
 use encoder::{Config, Pipeline};
 use pipewire as pw;
@@ -97,8 +98,22 @@ struct Opts {
     render: String,
     bitrate_kbps: i64,
     fps: u32,
+    resolution: OutputResolution,
     exit_on_stdin_eof: bool,
     audio: Vec<String>,
+    game_target: Option<String>,
+    mic_target: Option<String>,
+    game_gain_pct: u16,
+    mic_gain_pct: u16,
+}
+
+fn parse_resolution(raw: &str) -> OutputResolution {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1440p" | "1440" => OutputResolution::P1440,
+        "1080p" | "1080" => OutputResolution::P1080,
+        "720p" | "720" => OutputResolution::P720,
+        _ => OutputResolution::Native,
+    }
 }
 
 fn parse_args() -> Opts {
@@ -112,8 +127,13 @@ fn parse_args() -> Opts {
         render: "/dev/dri/renderD128".into(),
         bitrate_kbps: 20_000,
         fps: 60,
+        resolution: OutputResolution::Native,
         exit_on_stdin_eof: false,
         audio: Vec::new(),
+        game_target: None,
+        mic_target: None,
+        game_gain_pct: 100,
+        mic_gain_pct: 100,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -128,8 +148,23 @@ fn parse_args() -> Opts {
             "--render" => o.render = val(),
             "--bitrate-kbps" => o.bitrate_kbps = val().parse().unwrap_or(20_000),
             "--fps" => o.fps = val().parse().unwrap_or(60),
+            "--resolution" => o.resolution = parse_resolution(&val()),
             "--exit-on-stdin-eof" => o.exit_on_stdin_eof = true,
             "--audio" => o.audio = val().split(',').filter(|k| !k.is_empty()).map(str::to_owned).collect(),
+            "--game-target" => {
+                let v = val();
+                if !v.trim().is_empty() {
+                    o.game_target = Some(v);
+                }
+            }
+            "--mic-target" => {
+                let v = val();
+                if !v.trim().is_empty() {
+                    o.mic_target = Some(v);
+                }
+            }
+            "--game-gain" => o.game_gain_pct = val().parse::<u16>().unwrap_or(100).min(200),
+            "--mic-gain" => o.mic_gain_pct = val().parse::<u16>().unwrap_or(100).min(200),
             other => eprintln!("ignoring unknown argument {other}"),
         }
     }
@@ -137,7 +172,8 @@ fn parse_args() -> Opts {
         eprintln!(
             "usage: blaze-capture --node <pipewire node> [--secs N] [--ring DIR] [--seg 2] [--window 30]\n\
              \x20      [--encoder hevc_vaapi] [--render /dev/dri/renderD128] [--bitrate-kbps 20000] [--fps 60]\n\
-             \x20      [--audio game,mic]"
+             \x20      [--resolution native|1440p|1080p|720p] [--audio game,mic]\n\
+             \x20      [--game-target NODE] [--mic-target NODE] [--game-gain 100] [--mic-gain 100]"
         );
         std::process::exit(64);
     }
@@ -191,6 +227,7 @@ fn main() -> Result<(), pw::Error> {
     let streaming = Rc::new(Cell::new(false));
     let (st_cb, f_state) = (streaming.clone(), failed.clone());
     let audio_kinds = o.audio.clone();
+    let res_pref = o.resolution;
     let (enc_name, render, bitrate, window, fps) = (o.encoder.clone(), o.render.clone(), o.bitrate_kbps, o.window, o.fps as i32);
 
     let _listener = stream
@@ -219,7 +256,16 @@ fn main() -> Result<(), pw::Error> {
                 return;
             }
             let sz = info.size();
-            eprintln!("negotiated {:?} {}x{} modifier {:#x}", info.format(), sz.width, sz.height, info.modifier());
+            let (out_w, out_h) = res_pref.target_dims(sz.width as i32, sz.height as i32);
+            eprintln!(
+                "negotiated {:?} {}x{} -> encode {}x{} modifier {:#x}",
+                info.format(),
+                sz.width,
+                sz.height,
+                out_w,
+                out_h,
+                info.modifier()
+            );
             let Some(fourcc) = fourcc_for(info.format()) else {
                 *f_param.borrow_mut() = Some(format!("unsupported pixel format {:?}", info.format()));
                 return;
@@ -231,6 +277,8 @@ fn main() -> Result<(), pw::Error> {
                 fps,
                 width: sz.width as i32,
                 height: sz.height as i32,
+                out_width: out_w,
+                out_height: out_h,
                 drm_fourcc: fourcc,
                 ring: Ring::new(ring.dir.clone(), ring.seg_secs),
                 window_secs: window,
@@ -288,24 +336,54 @@ fn main() -> Result<(), pw::Error> {
         let mut props = properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
-            *pw::keys::MEDIA_ROLE => "Game",
+            *pw::keys::MEDIA_ROLE => if kind == "mic" { "Communication" } else { "Game" },
         };
         if kind == "game" {
-            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true"); // monitor of the default output
+            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true"); // monitor of selected or default output
+            if let Some(target) = o.game_target.as_deref() {
+                props.insert("target.object", target);
+            }
+        } else if kind == "mic" {
+            if let Some(target) = o.mic_target.as_deref() {
+                props.insert("target.object", target);
+            }
         }
+        let gain: f32 = if kind == "mic" {
+            (o.mic_gain_pct as f32) / 100.0
+        } else {
+            (o.game_gain_pct as f32) / 100.0
+        };
+        let kind_label = kind.clone();
         let ast = pw::stream::StreamBox::new(&core, &format!("blaze-audio-{kind}"), props)?;
         let (pl, fl) = (pipeline.clone(), failed.clone());
         let listener = ast
             .add_local_listener_with_user_data(())
+            .state_changed(move |_, _, old, new| {
+                eprintln!("pw audio[{kind_label}]: {old:?} -> {new:?}");
+            })
             .process(move |stream, _| {
                 let Some(mut b) = stream.dequeue_buffer() else { return };
                 let datas = b.datas_mut();
                 let Some(d) = datas.first_mut() else { return };
+                let offset = d.chunk().offset() as usize;
                 let size = d.chunk().size() as usize;
                 let Some(bytes) = d.data() else { return };
-                let bytes = &bytes[..size.min(bytes.len())];
-                let samples: Vec<f32> =
-                    bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                if offset >= bytes.len() || size == 0 {
+                    return;
+                }
+                let end = offset.saturating_add(size).min(bytes.len());
+                let bytes = &bytes[offset..end];
+                let samples: Vec<f32> = if (gain - 1.0).abs() < 0.001 {
+                    bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                } else {
+                    bytes
+                        .chunks_exact(4)
+                        .map(|c| (f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * gain).clamp(-1.0, 1.0))
+                        .collect()
+                };
                 let now = start.elapsed().as_micros() as i64;
                 if let Some(p) = pl.borrow_mut().as_mut() {
                     if let Err(e) = p.push_audio(idx, &samples, now) {

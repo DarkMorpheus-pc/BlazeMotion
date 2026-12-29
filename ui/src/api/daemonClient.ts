@@ -14,6 +14,29 @@ import {
 export type DaemonBufferMode = 'always' | 'in-game' | 'on-demand';
 export type DaemonGpuMode = 'auto' | 'manual';
 export type DaemonCodecPref = 'auto' | 'hevc' | 'h264' | 'av1';
+export type DaemonOutputResolution = 'native' | '1440p' | '1080p' | '720p';
+
+export interface DaemonDisplayOutput {
+  connector: string;
+  gpu_id: string;
+  resolution: string | null;
+}
+
+export interface DaemonAudioConfig {
+  game: boolean;
+  mic: boolean;
+  game_device?: string | null;
+  mic_device?: string | null;
+  game_volume_pct?: number;
+  mic_volume_pct?: number;
+  separate_tracks?: boolean;
+}
+
+export interface DaemonDisplayConfig {
+  monitor?: string | null;
+  resolution: DaemonOutputResolution;
+  show_cursor: boolean;
+}
 
 export interface DaemonGameInfo {
   key: string;
@@ -69,10 +92,8 @@ export interface DaemonConfig {
   post_trigger_tail_sec: number;
   bitrate_kbps: number;
   fps: number;
-  audio: {
-    game: boolean;
-    mic: boolean;
-  };
+  audio: DaemonAudioConfig;
+  display?: DaemonDisplayConfig;
   clips_dir: string | null;
   max_storage_gb: number;
   auto_delete_oldest: boolean;
@@ -290,6 +311,7 @@ export const daemonClient = {
   setBufferOn: (on: boolean) => rpc<void>({ cmd: 'buffer', on }),
   ackSync: () => rpc<void>({ cmd: 'ack_sync' }),
   listAudioNodes: () => rpc<{ nodes: DaemonAudioNode[] }>({ cmd: 'list_audio_nodes' }),
+  listDisplays: () => rpc<{ displays: DaemonDisplayOutput[] }>({ cmd: 'list_displays' }),
   exportClip: (id: string, preset: ExportPreset['id']) =>
     rpc<DaemonExportResult>({ cmd: 'export_clip', id, preset }),
 

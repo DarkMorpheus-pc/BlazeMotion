@@ -8,7 +8,8 @@ use blaze_core::clips;
 use blaze_core::config::{self, Config};
 use blaze_core::detect::{self, GameInfo, LinuxProc, WindowInfo};
 use blaze_core::export::{self, ExportPresetId};
-use blaze_core::protocol::{AudioNodesPayload, LibraryPayload, Request, Response, Status};
+use blaze_core::gpu;
+use blaze_core::protocol::{AudioNodesPayload, DisplaysPayload, LibraryPayload, Request, Response, Status};
 use blaze_core::session::{Event, PendingSync, Session};
 use capture::Recorder;
 use std::collections::HashMap;
@@ -317,6 +318,10 @@ fn handle_request(state: &State, req: Request) -> Response {
                 Err(e) => Response::err(e),
             };
         }
+        Request::ListDisplays => {
+            let displays = gpu::enumerate_displays(&gpu::sysfs_root());
+            return Response::data(serde_json::to_value(DisplaysPayload { displays }).unwrap());
+        }
         Request::ExportClip { id, preset } => return export_clip(state, id, preset),
         Request::TestSound => {
             sound::play(sound::Cue::ClipSaved);
@@ -419,6 +424,7 @@ fn handle_request(state: &State, req: Request) -> Response {
         | Request::ListFolders
         | Request::CreateFolder { .. }
         | Request::ListAudioNodes
+        | Request::ListDisplays
         | Request::ExportClip { .. }
         | Request::SetConfig { .. }
         | Request::InstallBinds
@@ -493,7 +499,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe-screencast") {
         let conn = args.get(2).map(String::as_str).unwrap_or("eDP-1");
-        match screencast::ScreenCast::start(conn) {
+        match screencast::ScreenCast::start(conn, true) {
             Ok(sc) => {
                 println!("screencast ok: connector={conn} pipewire_node={}", sc.node_id);
                 let _ = std::io::stdout().flush();

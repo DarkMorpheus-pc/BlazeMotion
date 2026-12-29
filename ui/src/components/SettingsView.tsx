@@ -1,11 +1,31 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, Check, Copy, Cpu, Download, Power, RefreshCw, Volume2 } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
+  Check,
+  Copy,
+  Cpu,
+  Download,
+  Headphones,
+  Layers,
+  Mic,
+  MicOff,
+  Monitor,
+  MousePointer,
+  Power,
+  RefreshCw,
+  Volume2,
+} from 'lucide-react';
+import {
+  DaemonAudioConfig,
+  DaemonAudioNode,
   DaemonBufferMode,
   DaemonCodecPref,
   DaemonConfig,
+  DaemonDisplayConfig,
+  DaemonDisplayOutput,
   DaemonGpuMode,
   DaemonGpuReport,
+  DaemonOutputResolution,
 } from '../api/daemonClient';
 import { GameClip, HotkeyBinding, RecorderSettings } from '../types/clip';
 import {
@@ -23,18 +43,26 @@ interface SettingsViewProps {
   daemonConfig: DaemonConfig | null;
   daemonConfigToml: { toml: string; path: string } | null;
   gpuReport: DaemonGpuReport | null;
+  audioNodes: DaemonAudioNode[];
+  displays: DaemonDisplayOutput[];
   isInGame: boolean;
   isRecording: boolean;
   isSavingClip: boolean;
   isProbingGpus: boolean;
+  isRefreshingAudio: boolean;
+  isRefreshingDisplays: boolean;
   recentClips: GameClip[];
   pendingBookmarksCount: number;
   onUpdateSettings: (patch: Partial<RecorderSettings>) => void;
   onUpdateDaemonConfig: (patch: Partial<DaemonConfig>) => void;
+  onUpdateAudioConfig: (patch: Partial<DaemonAudioConfig>, toastTitle?: string) => void;
+  onUpdateDisplayConfig: (patch: Partial<DaemonDisplayConfig>, toastTitle?: string) => void;
   onUpdateHotkey: (id: HotkeyBinding['id'], newCombo: string) => void;
   onInstallNiriBinds: () => void;
   onTestSoundCue: () => void;
   onRefreshGpus: () => void;
+  onRefreshAudioNodes: () => void;
+  onRefreshDisplays: () => void;
   onResetDefaults: () => void;
   onQuickSaveBuffer: (long?: boolean) => void;
   onOpenGallery: () => void;
@@ -74,24 +102,42 @@ const BUFFER_MODES: {
   },
 ];
 
+const RESOLUTION_OPTIONS: {
+  id: DaemonOutputResolution;
+  label: string;
+}[] = [
+  { id: 'native', label: 'Doğal' },
+  { id: '1440p', label: '1440p' },
+  { id: '1080p', label: '1080p' },
+  { id: '720p', label: '720p' },
+];
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   daemonOnline,
   daemonConfig,
   daemonConfigToml,
   gpuReport,
+  audioNodes,
+  displays,
   isInGame,
   isRecording,
   isSavingClip,
   isProbingGpus,
+  isRefreshingAudio,
+  isRefreshingDisplays,
   recentClips,
   pendingBookmarksCount,
   onUpdateSettings,
   onUpdateDaemonConfig,
+  onUpdateAudioConfig,
+  onUpdateDisplayConfig,
   onUpdateHotkey,
   onInstallNiriBinds,
   onTestSoundCue,
   onRefreshGpus,
+  onRefreshAudioNodes,
+  onRefreshDisplays,
   onResetDefaults,
   onQuickSaveBuffer,
   onOpenGallery,
@@ -116,6 +162,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [showRustToml, setShowRustToml] = useState(false);
   const [copiedToml, setCopiedToml] = useState(false);
+
+  const gameAudioEnabled = daemonConfig?.audio.game ?? true;
+  const micAudioEnabled = daemonConfig?.audio.mic ?? false;
+  const gameDevice = daemonConfig?.audio.game_device ?? '';
+  const micDevice = daemonConfig?.audio.mic_device ?? '';
+  const gameVolumePct = daemonConfig?.audio.game_volume_pct ?? 100;
+  const micVolumePct = daemonConfig?.audio.mic_volume_pct ?? 100;
+  const separateTracks = daemonConfig?.audio.separate_tracks ?? false;
+
+  const displayMonitor = daemonConfig?.display?.monitor ?? '';
+  const displayResolution: DaemonOutputResolution =
+    daemonConfig?.display?.resolution ?? 'native';
+  const showCursor = daemonConfig?.display?.show_cursor ?? true;
+
+  const [gameVolDraft, setGameVolDraft] = useState<number>(gameVolumePct);
+  const [micVolDraft, setMicVolDraft] = useState<number>(micVolumePct);
+
+  useEffect(() => {
+    setGameVolDraft(gameVolumePct);
+  }, [gameVolumePct]);
+
+  useEffect(() => {
+    setMicVolDraft(micVolumePct);
+  }, [micVolumePct]);
+
+  const outputDevices = useMemo(
+    () => audioNodes.filter((n) => n.media_class === 'Audio/Sink'),
+    [audioNodes]
+  );
+  const inputDevices = useMemo(
+    () => audioNodes.filter((n) => n.media_class === 'Audio/Source'),
+    [audioNodes]
+  );
+
+  const audioModeSummary = !gameAudioEnabled && !micAudioEnabled
+    ? 'Sessiz kayıt'
+    : gameAudioEnabled && micAudioEnabled
+    ? separateTracks
+      ? 'Masaüstü + Mikrofon · Ayrı izler (2 kanal)'
+      : 'Masaüstü + Mikrofon · Tek izde canlı miks'
+    : micAudioEnabled
+    ? 'Yalnızca mikrofon'
+    : 'Yalnızca masaüstü sesi';
 
   useEffect(() => {
     setCustomSecInput(String(settings.replayBufferSec));
@@ -632,7 +721,446 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </section>
 
-          {/* 2. Real Auto/Manual GPU Selection, Encoder & Storage */}
+          {/* 2. Audio & Microphone Control Panel */}
+          <section
+            aria-label="Ses ve mikrofon kayıt ayarları"
+            className="bg-[#1A1918] border border-white/[0.08] rounded-xl p-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {micAudioEnabled ? (
+                  <Mic className="w-4 h-4 text-[#DE836C]" strokeWidth={1.6} />
+                ) : (
+                  <MicOff className="w-4 h-4 text-[#A6A19B]" strokeWidth={1.6} />
+                )}
+                <h2 className="text-sm font-medium text-[#F4F1EC]">
+                  Ses ve mikrofon kontrol paneli
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-mono text-[#A6A19B] px-2 py-0.5 rounded bg-[#131312] border border-white/[0.08]">
+                  {audioModeSummary}
+                </span>
+                <button
+                  type="button"
+                  disabled={!daemonOnline || isRefreshingAudio}
+                  onClick={onRefreshAudioNodes}
+                  className="h-7 px-2.5 rounded-lg bg-[#131312] hover:bg-[#222120] disabled:opacity-40 border border-white/[0.08] text-xs text-[#A6A19B] hover:text-[#F4F1EC] flex items-center gap-1.5"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isRefreshingAudio ? 'animate-spin' : ''}`}
+                    strokeWidth={1.5}
+                  />
+                  <span>Cihazları yenile</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Desktop / Game Audio Card */}
+              <div className="rounded-lg bg-[#131312] border border-white/[0.08] p-4 space-y-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#F4F1EC]">
+                      <Headphones className="w-3.5 h-3.5 text-[#DE836C] shrink-0" strokeWidth={1.6} />
+                      <span>Masaüstü / oyun sesi</span>
+                    </div>
+                    <p className="text-[11px] text-[#75706A] mt-0.5">
+                      Seçili çıkış cihazının monitör sesini kaydeder
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!daemonOnline}
+                    aria-label="Masaüstü ve oyun sesi kaydı"
+                    aria-checked={gameAudioEnabled}
+                    onClick={() =>
+                      onUpdateAudioConfig(
+                        { game: !gameAudioEnabled },
+                        `Masaüstü sesi ${!gameAudioEnabled ? 'açıldı' : 'kapatıldı'}`
+                      )
+                    }
+                    className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 shrink-0 disabled:opacity-40 ${
+                      gameAudioEnabled
+                        ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                        : 'bg-[#1A1918] border-white/[0.08] text-[#75706A]'
+                    }`}
+                  >
+                    {gameAudioEnabled ? 'Açık' : 'Kapalı'}
+                  </button>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="setting-game-device" className="block text-[11px] text-[#A6A19B]">
+                    Çıkış kaynağı (PipeWire Sink)
+                  </label>
+                  <select
+                    id="setting-game-device"
+                    disabled={!daemonOnline || !gameAudioEnabled}
+                    value={gameDevice}
+                    onChange={(e) =>
+                      onUpdateAudioConfig(
+                        { game_device: e.target.value || null },
+                        'Masaüstü ses cihazı güncellendi'
+                      )
+                    }
+                    className="w-full h-9 px-3 bg-[#1A1918] border border-white/[0.08] rounded-lg text-xs text-[#F4F1EC] disabled:opacity-45"
+                  >
+                    <option value="">Sistem varsayılan çıkışı (otomatik)</option>
+                    {outputDevices.map((d) => (
+                      <option key={d.node_name} value={d.node_name}>
+                        {d.name}
+                      </option>
+                    ))}
+                    {gameDevice &&
+                      !outputDevices.some((d) => d.node_name === gameDevice) && (
+                        <option value={gameDevice}>{gameDevice} (bağlı değil)</option>
+                      )}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="setting-game-vol" className="text-[#A6A19B]">
+                      Masaüstü ses düzeyi
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!daemonOnline || !gameAudioEnabled || gameVolDraft === 100}
+                      onClick={() => {
+                        setGameVolDraft(100);
+                        onUpdateAudioConfig({ game_volume_pct: 100 });
+                      }}
+                      title="100% düzeyine sıfırla"
+                      className="font-mono tabular-nums text-[#F4F1EC] hover:text-[#DE836C] disabled:hover:text-[#F4F1EC]"
+                    >
+                      %{gameVolDraft}
+                    </button>
+                  </div>
+                  <input
+                    id="setting-game-vol"
+                    type="range"
+                    disabled={!daemonOnline || !gameAudioEnabled}
+                    min={0}
+                    max={200}
+                    step={5}
+                    value={gameVolDraft}
+                    onChange={(e) => setGameVolDraft(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (gameVolDraft !== gameVolumePct) {
+                        onUpdateAudioConfig({ game_volume_pct: gameVolDraft });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (gameVolDraft !== gameVolumePct) {
+                        onUpdateAudioConfig({ game_volume_pct: gameVolDraft });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (gameVolDraft !== gameVolumePct) {
+                        onUpdateAudioConfig({ game_volume_pct: gameVolDraft });
+                      }
+                    }}
+                    className="w-full accent-[#C86850] disabled:opacity-45"
+                  />
+                </div>
+              </div>
+
+              {/* Microphone Audio Card */}
+              <div className="rounded-lg bg-[#131312] border border-white/[0.08] p-4 space-y-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#F4F1EC]">
+                      <Mic className="w-3.5 h-3.5 text-[#DE836C] shrink-0" strokeWidth={1.6} />
+                      <span>Mikrofon sesi</span>
+                    </div>
+                    <p className="text-[11px] text-[#75706A] mt-0.5">
+                      Sesini klip kaydına canlı olarak dahil eder
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!daemonOnline}
+                    aria-label="Mikrofon kaydı"
+                    aria-checked={micAudioEnabled}
+                    onClick={() =>
+                      onUpdateAudioConfig(
+                        { mic: !micAudioEnabled },
+                        `Mikrofon kaydı ${!micAudioEnabled ? 'açıldı' : 'kapatıldı'}`
+                      )
+                    }
+                    className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 shrink-0 disabled:opacity-40 ${
+                      micAudioEnabled
+                        ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                        : 'bg-[#1A1918] border-white/[0.08] text-[#75706A]'
+                    }`}
+                  >
+                    {micAudioEnabled ? 'Açık' : 'Kapalı'}
+                  </button>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="setting-mic-device" className="block text-[11px] text-[#A6A19B]">
+                    Mikrofon cihazı (PipeWire Source)
+                  </label>
+                  <select
+                    id="setting-mic-device"
+                    disabled={!daemonOnline || !micAudioEnabled}
+                    value={micDevice}
+                    onChange={(e) =>
+                      onUpdateAudioConfig(
+                        { mic_device: e.target.value || null },
+                        'Mikrofon cihazı güncellendi'
+                      )
+                    }
+                    className="w-full h-9 px-3 bg-[#1A1918] border border-white/[0.08] rounded-lg text-xs text-[#F4F1EC] disabled:opacity-45"
+                  >
+                    <option value="">Sistem varsayılan mikrofonu (otomatik)</option>
+                    {inputDevices.map((d) => (
+                      <option key={d.node_name} value={d.node_name}>
+                        {d.name}
+                      </option>
+                    ))}
+                    {micDevice &&
+                      !inputDevices.some((d) => d.node_name === micDevice) && (
+                        <option value={micDevice}>{micDevice} (bağlı değil)</option>
+                      )}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label htmlFor="setting-mic-vol" className="text-[#A6A19B]">
+                      Mikrofon kazancı
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!daemonOnline || !micAudioEnabled || micVolDraft === 100}
+                      onClick={() => {
+                        setMicVolDraft(100);
+                        onUpdateAudioConfig({ mic_volume_pct: 100 });
+                      }}
+                      title="100% düzeyine sıfırla"
+                      className="font-mono tabular-nums text-[#F4F1EC] hover:text-[#DE836C] disabled:hover:text-[#F4F1EC]"
+                    >
+                      %{micVolDraft}
+                    </button>
+                  </div>
+                  <input
+                    id="setting-mic-vol"
+                    type="range"
+                    disabled={!daemonOnline || !micAudioEnabled}
+                    min={0}
+                    max={200}
+                    step={5}
+                    value={micVolDraft}
+                    onChange={(e) => setMicVolDraft(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (micVolDraft !== micVolumePct) {
+                        onUpdateAudioConfig({ mic_volume_pct: micVolDraft });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (micVolDraft !== micVolumePct) {
+                        onUpdateAudioConfig({ mic_volume_pct: micVolDraft });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (micVolDraft !== micVolumePct) {
+                        onUpdateAudioConfig({ mic_volume_pct: micVolDraft });
+                      }
+                    }}
+                    className="w-full accent-[#C86850] disabled:opacity-45"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Option A Track Mixing Mode Selector */}
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center gap-1.5 text-xs text-[#A6A19B]">
+                <Layers className="w-3.5 h-3.5 text-[#DE836C]" strokeWidth={1.6} />
+                <span>Klip ses izi kayıt biçimi</span>
+              </div>
+              <div
+                role="group"
+                aria-label="Klip ses izi kayıt biçimi"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-1 p-1 bg-[#131312] border border-white/[0.08] rounded-lg"
+              >
+                <button
+                  type="button"
+                  disabled={!daemonOnline}
+                  aria-pressed={!separateTracks}
+                  onClick={() =>
+                    onUpdateAudioConfig(
+                      { separate_tracks: false },
+                      'Ses modu: Tek izde canlı miks'
+                    )
+                  }
+                  className={`h-8 px-3 rounded-[6px] text-xs transition-colors duration-150 whitespace-nowrap truncate disabled:opacity-40 ${
+                    !separateTracks
+                      ? 'surface-active font-medium text-[#F4F1EC]'
+                      : 'font-normal text-[#A6A19B] hover:text-[#F4F1EC]'
+                  }`}
+                >
+                  Tek izde birleştir (Önerilen)
+                </button>
+                <button
+                  type="button"
+                  disabled={!daemonOnline}
+                  aria-pressed={separateTracks}
+                  onClick={() =>
+                    onUpdateAudioConfig(
+                      { separate_tracks: true },
+                      'Ses modu: Ayrı ses izleri (çoklu kanal)'
+                    )
+                  }
+                  className={`h-8 px-3 rounded-[6px] text-xs transition-colors duration-150 whitespace-nowrap truncate disabled:opacity-40 ${
+                    separateTracks
+                      ? 'surface-active font-medium text-[#F4F1EC]'
+                      : 'font-normal text-[#A6A19B] hover:text-[#F4F1EC]'
+                  }`}
+                >
+                  Ayrı ses izleri (Çoklu kanal)
+                </button>
+              </div>
+              <p className="text-xs text-[#75706A]">
+                {!separateTracks
+                  ? 'Masaüstü ve mikrofon sesini tek stereo AAC izinde birleştirir; Blaze Motion, Discord, VLC ve tarayıcılarda her iki ses anında birlikte duyulur.'
+                  : 'Kanal 1 masaüstü, Kanal 2 mikrofon olarak ayrı AAC izlerine (-map 0) yazar; kurgu yazılımlarında ayrı kontrol edilir, Discord/Shorts dışa aktarımında otomatik birleştirilir.'}
+              </p>
+            </div>
+          </section>
+
+          {/* 3. Screen & Display Capture Control Panel */}
+          <section
+            aria-label="Ekran ve görüntü yakalama ayarları"
+            className="bg-[#1A1918] border border-white/[0.08] rounded-xl p-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Monitor className="w-4 h-4 text-[#DE836C]" strokeWidth={1.6} />
+                <h2 className="text-sm font-medium text-[#F4F1EC]">
+                  Ekran ve görüntü yakalama
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={!daemonOnline || isRefreshingDisplays}
+                onClick={onRefreshDisplays}
+                className="h-7 px-2.5 rounded-lg bg-[#131312] hover:bg-[#222120] disabled:opacity-40 border border-white/[0.08] text-xs text-[#A6A19B] hover:text-[#F4F1EC] flex items-center gap-1.5"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isRefreshingDisplays ? 'animate-spin' : ''}`}
+                  strokeWidth={1.5}
+                />
+                <span>Monitörleri tara</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-end">
+              <div className="sm:col-span-6 space-y-1">
+                <label htmlFor="setting-display-monitor" className="block text-xs text-[#A6A19B]">
+                  Kayıt monitörü (Wayland / DRM)
+                </label>
+                <select
+                  id="setting-display-monitor"
+                  disabled={!daemonOnline}
+                  value={displayMonitor}
+                  onChange={(e) =>
+                    onUpdateDisplayConfig(
+                      { monitor: e.target.value || null },
+                      'Kayıt monitörü güncellendi'
+                    )
+                  }
+                  className="w-full h-9 px-3 bg-[#131312] border border-white/[0.08] rounded-lg text-xs font-mono text-[#F4F1EC]"
+                >
+                  <option value="">Otomatik (aktif GPU birincil ekranı)</option>
+                  {displays.map((d) => (
+                    <option key={`${d.gpu_id}-${d.connector}`} value={d.connector}>
+                      {d.connector}
+                      {d.resolution ? ` · ${d.resolution}` : ''} ({d.gpu_id})
+                    </option>
+                  ))}
+                  {displayMonitor &&
+                    !displays.some((d) => d.connector === displayMonitor) && (
+                      <option value={displayMonitor}>
+                        {displayMonitor} (bağlı değil)
+                      </option>
+                    )}
+                </select>
+              </div>
+
+              <div className="sm:col-span-6 space-y-1">
+                <span className="block text-xs text-[#A6A19B]">
+                  Çıkış çözünürlüğü (VA-API ölçekleme)
+                </span>
+                <div
+                  role="group"
+                  aria-label="Çıkış çözünürlüğü"
+                  className="grid grid-cols-4 gap-1 p-1 bg-[#131312] border border-white/[0.08] rounded-lg h-9"
+                >
+                  {RESOLUTION_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={!daemonOnline}
+                      aria-pressed={displayResolution === opt.id}
+                      onClick={() =>
+                        onUpdateDisplayConfig(
+                          { resolution: opt.id },
+                          `Çıkış çözünürlüğü: ${opt.label}`
+                        )
+                      }
+                      className={`rounded-[5px] text-xs font-mono transition-colors duration-150 disabled:opacity-40 ${
+                        displayResolution === opt.id
+                          ? 'surface-active font-medium text-[#F4F1EC]'
+                          : 'text-[#A6A19B] hover:text-[#F4F1EC]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-4 border-t border-white/[0.08]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[#F4F1EC]">
+                  <MousePointer className="w-3.5 h-3.5 text-[#DE836C] shrink-0" strokeWidth={1.6} />
+                  <span>Fare imlecini kayda dahil et</span>
+                </div>
+                <p className="text-[11px] text-[#75706A] mt-0.5">
+                  Kapalıyken ScreenCast imleç katmanı gizlenir (sinematik / temiz oyun kaydı).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={!daemonOnline}
+                aria-label="Fare imlecini kayda dahil et"
+                aria-checked={showCursor}
+                onClick={() =>
+                  onUpdateDisplayConfig(
+                    { show_cursor: !showCursor },
+                    `Fare imleci ${!showCursor ? 'gösterilecek' : 'gizlenecek'}`
+                  )
+                }
+                className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 whitespace-nowrap shrink-0 disabled:opacity-40 ${
+                  showCursor
+                    ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                    : 'bg-[#131312] border-white/[0.08] text-[#75706A]'
+                }`}
+              >
+                {showCursor ? 'Açık' : 'Kapalı'}
+              </button>
+            </div>
+          </section>
+
+          {/* 4. Real Auto/Manual GPU Selection, Encoder & Storage */}
           <section
             aria-label="GPU seçimi, kodlayıcı ve depolama"
             className="bg-[#1A1918] border border-white/[0.08] rounded-xl p-5 space-y-5"

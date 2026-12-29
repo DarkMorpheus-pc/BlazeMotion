@@ -1,6 +1,6 @@
 import React from 'react';
 import { RefreshCw } from 'lucide-react';
-import { DaemonConfig } from '../api/daemonClient';
+import { DaemonAudioConfig, DaemonConfig } from '../api/daemonClient';
 import { PipeWireAppNode, PipeWireBusTarget } from '../types/clip';
 
 interface AudioMixerViewProps {
@@ -10,6 +10,7 @@ interface AudioMixerViewProps {
   isRefreshing: boolean;
   onRefreshNodes: () => void;
   onToggleAudioTrack: (track: 'game' | 'mic', enabled: boolean) => void;
+  onUpdateAudioConfig: (patch: Partial<DaemonAudioConfig>, toastTitle?: string) => void;
 }
 
 const BUS_OPTIONS: { id: PipeWireBusTarget; label: string }[] = [
@@ -26,6 +27,7 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
   isRefreshing,
   onRefreshNodes,
   onToggleAudioTrack,
+  onUpdateAudioConfig,
 }) => {
   const gameCount = nodes.filter((n) => n.assignedBus === 'game').length;
   const micCount = nodes.filter((n) => n.assignedBus === 'mic').length;
@@ -34,6 +36,9 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
 
   const gameAudioEnabled = daemonConfig?.audio.game ?? true;
   const micAudioEnabled = daemonConfig?.audio.mic ?? false;
+  const gameVolumePct = daemonConfig?.audio.game_volume_pct ?? 100;
+  const micVolumePct = daemonConfig?.audio.mic_volume_pct ?? 100;
+  const separateTracks = daemonConfig?.audio.separate_tracks ?? false;
 
   return (
     <div className="p-6 max-w-[1440px] mx-auto space-y-6">
@@ -68,8 +73,8 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
           <div className="text-lg font-medium font-mono tabular-nums text-[#F4F1EC] mt-1">
             {gameAudioEnabled ? 'Aktif' : 'Kapalı'} · {gameCount} düğüm
           </div>
-          <div className="text-xs font-mono text-[#75706A] mt-0.5">
-            AAC 160 kbps · default-sink.monitor
+          <div className="text-xs font-mono text-[#75706A] mt-0.5 truncate">
+            %{gameVolumePct} · {daemonConfig?.audio.game_device || 'varsayılan çıkış'}
           </div>
         </div>
         <div className="p-4">
@@ -77,8 +82,8 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
           <div className="text-lg font-medium font-mono tabular-nums text-[#F4F1EC] mt-1">
             {micAudioEnabled ? 'Aktif' : 'Kapalı'} · {micCount} düğüm
           </div>
-          <div className="text-xs font-mono text-[#75706A] mt-0.5">
-            AAC 96 kbps · varsayılan giriş
+          <div className="text-xs font-mono text-[#75706A] mt-0.5 truncate">
+            %{micVolumePct} · {daemonConfig?.audio.mic_device || 'varsayılan giriş'}
           </div>
         </div>
         <div className="p-4">
@@ -206,10 +211,10 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
             <div className="flex items-start justify-between gap-3 pt-4 border-t border-white/[0.08]">
               <div>
                 <div className="text-xs font-medium text-[#F4F1EC]">
-                  Mikrofonu ayrı kanal kaydet
+                  Mikrofon kaydı
                 </div>
                 <p className="text-xs text-[#75706A] mt-0.5 leading-relaxed">
-                  Gizlilik için varsayılan kapalıdır; açıldığında Kanal 2 (AAC 96 kbps) eklenir
+                  Gizlilik için varsayılan kapalıdır; açıldığında sesiniz kliplere yansır
                 </p>
               </div>
               <button
@@ -226,6 +231,39 @@ export const AudioMixerView: React.FC<AudioMixerViewProps> = ({
                 }`}
               >
                 {micAudioEnabled ? 'Açık' : 'Kapalı'}
+              </button>
+            </div>
+
+            <div className="flex items-start justify-between gap-3 pt-4 border-t border-white/[0.08]">
+              <div>
+                <div className="text-xs font-medium text-[#F4F1EC]">
+                  Ayrı ses izleri (çoklu kanal)
+                </div>
+                <p className="text-xs text-[#75706A] mt-0.5 leading-relaxed">
+                  Kapalıyken masaüstü + mikrofon tek AAC izinde birleştirilir; açıkken ayrı kanallar korunur
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                disabled={!daemonOnline}
+                aria-label="Ayrı ses izleri"
+                aria-checked={separateTracks}
+                onClick={() =>
+                  onUpdateAudioConfig(
+                    { separate_tracks: !separateTracks },
+                    !separateTracks
+                      ? 'Ses modu: Ayrı ses izleri'
+                      : 'Ses modu: Tek izde canlı miks'
+                  )
+                }
+                className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors duration-150 shrink-0 disabled:opacity-40 ${
+                  separateTracks
+                    ? 'surface-active border-[#C86850]/50 text-[#DE836C]'
+                    : 'bg-[#131312] border-white/[0.08] text-[#75706A]'
+                }`}
+              >
+                {separateTracks ? 'Çoklu iz' : 'Tek iz miks'}
               </button>
             </div>
 

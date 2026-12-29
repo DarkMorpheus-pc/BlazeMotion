@@ -23,6 +23,8 @@ pub struct Config {
     pub fps: i32,
     pub width: i32,
     pub height: i32,
+    pub out_width: i32,
+    pub out_height: i32,
     pub drm_fourcc: u32,
     pub ring: Ring,
     pub window_secs: u32,
@@ -92,6 +94,78 @@ struct Segmenter {
 
 const AUDIO_RATE: i32 = 48_000;
 const AAC_FRAME: usize = 1024;
+/// Maximum forward gap padded with zeros on wake-up (2 seconds) before hard resync.
+const MAX_PAD_GAP_SAMPLES: i64 = (AUDIO_RATE as i64) * 2;
+/// Stale-PTS threshold behind segment start (500 ms) before advancing silence cursor.
+const STALE_SEG_LAG_SAMPLES: i64 = (AUDIO_RATE as i64) / 2;
+
+#[derive(Debug, PartialEq, Eq)]
+enum AudioSyncAction {
+    /// Start timeline at `start_pts` (first chunk).
+    Init { start_pts: i64 },
+    /// Append incoming samples directly to existing timeline (normal jitter / monotonic clamp).
+    Append,
+    /// Pad `zeros` silent samples before incoming chunk so `amix` sees a contiguous timeline without holes.
+    PadZeros { zeros: usize },
+    /// Clear pending buffer and hard-resync to `new_pts` (large >2s pause/discontinuity).
+    HardResync { new_pts: i64 },
+}
+
+fn plan_audio_sync(
+    expected_pts: Option<i64>,
+    chunk_start_raw: i64,
+    min_valid_pts: i64,
+) -> AudioSyncAction {
+    let chunk_start = chunk_start_raw.max(min_valid_pts);
+    let Some(expected) = expected_pts else {
+        return AudioSyncAction::Init { start_pts: chunk_start };
+    };
+    let gap = chunk_start - expected;
+    if gap > MAX_PAD_GAP_SAMPLES {
+        AudioSyncAction::HardResync { new_pts: chunk_start }
+    } else if gap > (AUDIO_RATE as i64 / 20) {
+        AudioSyncAction::PadZeros { zeros: gap as usize }
+    } else {
+        AudioSyncAction::Append
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IdleSilencePlan {
+    reset_to_pts: Option<i64>,
+    zeros: usize,
+}
+
+fn plan_idle_silence(
+    next_pts: Option<i64>,
+    pending_len: usize,
+    last_encoded_pts: Option<i64>,
+    seg_start_pts: i64,
+    safe_target_pts: i64,
+) -> IdleSilencePlan {
+    let floor_pts = last_encoded_pts
+        .map(|p| p + AAC_FRAME as i64)
+        .unwrap_or(seg_start_pts)
+        .max(seg_start_pts);
+    let (reset_to_pts, cur_pts) = match next_pts {
+        None => (Some(floor_pts), floor_pts),
+        Some(p) => {
+            let cur = p + pending_len as i64;
+            if cur + STALE_SEG_LAG_SAMPLES < seg_start_pts {
+                // Historical PTS from pre-keyframe audio or pre-pause interval: advance cleanly to segment start.
+                (Some(floor_pts), floor_pts)
+            } else {
+                (None, cur)
+            }
+        }
+    };
+    let zeros = if safe_target_pts > cur_pts {
+        ((safe_target_pts - cur_pts) as usize).min((AUDIO_RATE as usize) / 2)
+    } else {
+        0
+    };
+    IdleSilencePlan { reset_to_pts, zeros }
+}
 
 struct AudioEnc {
     enc: *mut ff::AVCodecContext,
@@ -101,6 +175,10 @@ struct AudioEnc {
     pending: [Vec<f32>; 2],
     /// pts (in samples) of the first pending sample; None until the first chunk arrives
     next_pts: Option<i64>,
+    /// wall-clock microsecond of last real PipeWire audio chunk (for idle silence fill)
+    last_audio_us: Option<i64>,
+    /// last encoded AAC frame PTS (guarantees strictly monotonic timestamps)
+    last_encoded_pts: Option<i64>,
     stream_index: i32,
 }
 
@@ -133,11 +211,15 @@ impl Pipeline {
         if cfg.width <= 0 || cfg.height <= 0 || cfg.width > 16384 || cfg.height > 16384 {
             return Err(format!("invalid capture size {}x{}", cfg.width, cfg.height));
         }
+        if cfg.out_width <= 0 || cfg.out_height <= 0 || cfg.out_width > 16384 || cfg.out_height > 16384 {
+            return Err(format!("invalid output size {}x{}", cfg.out_width, cfg.out_height));
+        }
         let sw = sw_format(cfg.drm_fourcc)?;
         let node = CString::new(cfg.render_node.clone()).map_err(|_| "render node contains NUL")?;
         let name = CString::new(cfg.encoder.clone()).map_err(|_| "encoder name contains NUL")?;
         let bitrate = cfg.bitrate_bps;
-        let (width, height, fps) = (cfg.width, cfg.height, cfg.fps);
+        let (width, height, out_width, out_height, fps) =
+            (cfg.width, cfg.height, cfg.out_width, cfg.out_height, cfg.fps);
         let rb = i32::try_from(bitrate).map_err(|_| "bitrate too large")?;
         let seg = Segmenter {
             seq: cfg.ring.list().last().map(|s| s.seq + 2).unwrap_or(1), // +2 leaves a gap after a restart
@@ -231,7 +313,12 @@ impl Pipeline {
         (*inputs).filter_ctx = p.sink;
         (*inputs).pad_idx = 0;
         (*inputs).next = null_mut();
-        let desc = c"hwmap=derive_device=vaapi,scale_vaapi=format=nv12";
+        let desc_str = if out_width != width || out_height != height {
+            format!("hwmap=derive_device=vaapi,scale_vaapi=w={out_width}:h={out_height}:format=nv12")
+        } else {
+            "hwmap=derive_device=vaapi,scale_vaapi=format=nv12".to_string()
+        };
+        let desc = CString::new(desc_str).map_err(|_| "filter graph string contains NUL")?;
         let r = ff::avfilter_graph_parse_ptr(p.graph, desc.as_ptr(), &mut inputs, &mut outputs, null_mut());
         ff::avfilter_inout_free(&mut inputs);
         ff::avfilter_inout_free(&mut outputs);
@@ -248,8 +335,8 @@ impl Pipeline {
             return Err("out of memory".into());
         }
         let enc = p.enc;
-        (*enc).width = width;
-        (*enc).height = height;
+        (*enc).width = out_width;
+        (*enc).height = out_height;
         (*enc).pix_fmt = Pix::AV_PIX_FMT_VAAPI;
         (*enc).time_base = ff::AVRational { num: 1, den: 1_000_000 };
         (*enc).framerate = ff::AVRational { num: fps, den: 1 };
@@ -344,22 +431,68 @@ impl Pipeline {
     }
 
     /// Static screen: re-encode the last converted frame at a low rate so
-    /// segments keep closing (no GPU work besides a skip-frame encode).
+    /// segments keep closing, and pad silent AAC frames for any idle/suspended
+    /// PipeWire audio track so MPEG-TS segments always carry valid continuous audio.
     pub fn heartbeat(&mut self, now_us: i64, min_gap_us: i64) -> Result<(), String> {
-        if self.last.is_null() || now_us - self.last_encode_pts_us < min_gap_us {
+        if !self.last.is_null() && now_us - self.last_encode_pts_us >= min_gap_us {
+            unsafe {
+                let f = ff::av_frame_clone(self.last);
+                (*f).pts = now_us;
+                let r = self.encode(f, now_us);
+                let mut f = f;
+                ff::av_frame_free(&mut f);
+                if r.is_ok() {
+                    self.counters.heartbeat_frames += 1;
+                }
+                r?;
+            }
+        }
+        self.fill_idle_audio_silence(now_us)?;
+        Ok(())
+    }
+
+    /// Emit silence up to `now_us - 100ms` for any audio track that hasn't received
+    /// PipeWire callbacks recently (e.g. suspended desktop sink while talking on mic).
+    fn fill_idle_audio_silence(&mut self, now_us: i64) -> Result<(), String> {
+        if self.seg.oc.is_null() || now_us < 150_000 {
             return Ok(());
         }
-        unsafe {
-            let f = ff::av_frame_clone(self.last);
-            (*f).pts = now_us;
-            let r = self.encode(f, now_us);
-            let mut f = f;
-            ff::av_frame_free(&mut f);
-            if r.is_ok() {
-                self.counters.heartbeat_frames += 1;
+        let safe_target_pts = (now_us - 100_000) * AUDIO_RATE as i64 / 1_000_000;
+        let seg_start_pts = self.seg.start_pts_us * AUDIO_RATE as i64 / 1_000_000;
+        for track in 0..self.audio.len() {
+            let need_zeros = {
+                let a = &mut self.audio[track];
+                let idle = a.last_audio_us.map_or(true, |t| now_us - t >= 300_000);
+                if !idle {
+                    0usize
+                } else {
+                    let plan = plan_idle_silence(
+                        a.next_pts,
+                        a.pending[0].len(),
+                        a.last_encoded_pts,
+                        seg_start_pts,
+                        safe_target_pts,
+                    );
+                    if let Some(reset_pts) = plan.reset_to_pts {
+                        a.pending[0].clear();
+                        a.pending[1].clear();
+                        a.next_pts = Some(reset_pts);
+                    }
+                    plan.zeros
+                }
+            };
+            if need_zeros > 0 {
+                let a = &mut self.audio[track];
+                a.pending[0].resize(a.pending[0].len() + need_zeros, 0.0);
+                a.pending[1].resize(a.pending[1].len() + need_zeros, 0.0);
+                unsafe {
+                    while self.audio[track].pending[0].len() >= AAC_FRAME {
+                        self.encode_audio_frame(track)?;
+                    }
+                }
             }
-            r
         }
+        Ok(())
     }
 
     unsafe fn encode(&mut self, frame: *mut ff::AVFrame, pts_us: i64) -> Result<(), String> {
@@ -480,6 +613,8 @@ impl Pipeline {
                 pkt: ff::av_packet_alloc(),
                 pending: [Vec::new(), Vec::new()],
                 next_pts: None,
+                last_audio_us: None,
+                last_encoded_pts: None,
                 stream_index: self.audio.len() as i32 + 1,
             };
             (*enc).sample_rate = AUDIO_RATE;
@@ -506,18 +641,22 @@ impl Pipeline {
         unsafe {
             let (left, right) = {
                 let a = &mut self.audio[track];
-                // timeline position of the first sample of this chunk
-                let chunk_start = now_us * AUDIO_RATE as i64 / 1_000_000 - n as i64;
+                a.last_audio_us = Some(now_us);
+                let min_valid_pts = a.last_encoded_pts.map(|p| p + AAC_FRAME as i64).unwrap_or(0);
+                let chunk_start_raw = now_us * AUDIO_RATE as i64 / 1_000_000 - n as i64;
                 let expected = a.next_pts.map(|p| p + a.pending[0].len() as i64);
-                match expected {
-                    None => a.next_pts = Some(chunk_start),
-                    // hard resync only on real discontinuities (>50 ms), never on jitter
-                    Some(e) if (e - chunk_start).abs() > (AUDIO_RATE as i64 / 20) => {
+                match plan_audio_sync(expected, chunk_start_raw, min_valid_pts) {
+                    AudioSyncAction::Init { start_pts } => a.next_pts = Some(start_pts),
+                    AudioSyncAction::Append => {}
+                    AudioSyncAction::PadZeros { zeros } => {
+                        a.pending[0].resize(a.pending[0].len() + zeros, 0.0);
+                        a.pending[1].resize(a.pending[1].len() + zeros, 0.0);
+                    }
+                    AudioSyncAction::HardResync { new_pts } => {
                         a.pending[0].clear();
                         a.pending[1].clear();
-                        a.next_pts = Some(chunk_start);
+                        a.next_pts = Some(new_pts);
                     }
-                    _ => {}
                 }
                 for fr in interleaved.chunks_exact(2) {
                     a.pending[0].push(fr[0]);
@@ -546,8 +685,10 @@ impl Pipeline {
             dst.copy_from_slice(&a.pending[ch][..AAC_FRAME]);
             a.pending[ch].drain(..AAC_FRAME);
         }
-        let pts = a.next_pts.unwrap_or(0);
+        let min_pts = a.last_encoded_pts.map(|p| p + AAC_FRAME as i64).unwrap_or(0);
+        let pts = a.next_pts.unwrap_or(min_pts).max(min_pts);
         (*f).pts = pts;
+        a.last_encoded_pts = Some(pts);
         a.next_pts = Some(pts + AAC_FRAME as i64);
         let r = ff::avcodec_send_frame(a.enc, f);
         ff::av_frame_unref(f);
@@ -595,5 +736,50 @@ impl Drop for Pipeline {
             ff::av_buffer_unref(&mut self.drm_frames);
             ff::av_buffer_unref(&mut self.drm_dev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_sync_pads_idle_wakeup_gap_and_keeps_pts_monotonic() {
+        // Initial chunk initializes timeline
+        assert_eq!(plan_audio_sync(None, 4800, 0), AudioSyncAction::Init { start_pts: 4800 });
+
+        // Normal 20ms jitter -> append directly without gap or resync
+        assert_eq!(plan_audio_sync(Some(48_000), 48_960, 47_000), AudioSyncAction::Append);
+
+        // Idle-to-active wake-up: 200ms (9600 samples) gap -> MUST pad zeros instead of jumping PTS!
+        assert_eq!(
+            plan_audio_sync(Some(48_000), 57_600, 47_000),
+            AudioSyncAction::PadZeros { zeros: 9600 }
+        );
+
+        // Late chunk behind current cursor -> keep monotonic timeline (Append, never jump backwards)
+        assert_eq!(plan_audio_sync(Some(50_000), 40_000, 49_000), AudioSyncAction::Append);
+
+        // Huge >2s pause discontinuity -> hard resync forward
+        assert_eq!(
+            plan_audio_sync(Some(48_000), 200_000, 47_000),
+            AudioSyncAction::HardResync { new_pts: 200_000 }
+        );
+    }
+
+    #[test]
+    fn idle_silence_advances_stale_pts_to_segment_start() {
+        // Fresh track with no prior audio starts at seg_start_pts (480_000 = 10s) and fills up to target
+        let p0 = plan_idle_silence(None, 0, None, 480_000, 490_000);
+        assert_eq!(p0, IdleSilencePlan { reset_to_pts: Some(480_000), zeros: 10_000 });
+
+        // Audio arrived pre-keyframe or pre-pause at t=1s (48_000), new segment rolled at t=10s (480_000):
+        // MUST advance to seg_start_pts instead of emitting historical bursts from t=1s!
+        let p_stale = plan_idle_silence(Some(48_000), 512, Some(46_976), 480_000, 492_000);
+        assert_eq!(p_stale, IdleSilencePlan { reset_to_pts: Some(480_000), zeros: 12_000 });
+
+        // Normal ongoing segment (cur within 500ms of seg_start): continues smoothly without reset
+        let p_ok = plan_idle_silence(Some(480_000), 512, Some(478_976), 480_000, 490_000);
+        assert_eq!(p_ok, IdleSilencePlan { reset_to_pts: None, zeros: 9_488 });
     }
 }

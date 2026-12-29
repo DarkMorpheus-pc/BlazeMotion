@@ -56,6 +56,62 @@ pub struct ExportResult {
     pub size_bytes: u64,
 }
 
+/// Parse `ffprobe -v error -select_streams a -show_entries stream=index,sample_rate,channels -of json`
+/// output and return the audio-ordinal indices (`0`, `1`, ...) of top-level `"streams"` entries
+/// that contain valid audio parameters (`sample_rate > 0`, `channels > 0`).
+/// Reading only top-level `"streams"` avoids MPEG-TS duplicate entries inside `"programs"`.
+pub fn parse_ffprobe_audio_ordinals(json: &str) -> Result<Vec<usize>, String> {
+    let val = serde_json::from_str::<serde_json::Value>(json).map_err(|e| format!("parse ffprobe json: {e}"))?;
+    let Some(streams) = val.get("streams").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let ordinals = streams
+        .iter()
+        .enumerate()
+        .filter_map(|(ord, s)| {
+            let sr = s
+                .get("sample_rate")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())))
+                .unwrap_or(0);
+            let ch = s
+                .get("channels")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())))
+                .unwrap_or(0);
+            (sr > 0 && ch > 0).then_some(ord)
+        })
+        .collect();
+    Ok(ordinals)
+}
+
+/// Probe the valid audio-ordinal indices in a media container.
+/// Returns `None` if `ffprobe` fails or cannot run (so callers can distinguish probe failure from video-only).
+pub fn probe_audio_stream_ordinals(path: &Path) -> Option<Vec<usize>> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index,sample_rate,channels",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ffprobe_audio_ordinals(&String::from_utf8_lossy(&out.stdout)).ok()
+}
+
+/// Convenience helper returning how many populated audio streams exist (0 on error or video-only).
+pub fn probe_audio_stream_count(path: &Path) -> usize {
+    probe_audio_stream_ordinals(path).map_or(0, |v| v.len())
+}
+
 /// Compute target video bitrate in kbps for a target file size (with 160 kbps audio).
 pub fn target_video_bitrate_kbps(target_mb: f64, duration_secs: f64) -> u32 {
     let dur = duration_secs.max(1.0);
@@ -64,12 +120,26 @@ pub fn target_video_bitrate_kbps(target_mb: f64, duration_secs: f64) -> u32 {
     (video.round() as u32).clamp(500, 60_000)
 }
 
-/// Build the ffmpeg argument vector for a clip + preset.
+/// Build the ffmpeg argument vector for a clip + preset (assumes 1 audio stream when not probed).
 pub fn build_ffmpeg_args(
     clip: &ClipRecord,
     preset: ExportPresetId,
     out_path: &Path,
     render_node: Option<&str>,
+) -> Vec<String> {
+    build_ffmpeg_args_with_audio_ordinals(clip, preset, out_path, render_node, Some(&[0]))
+}
+
+/// Build the ffmpeg argument vector for a clip + preset given the probed valid audio stream ordinals.
+/// When `audio_ordinals` is `None` (probe failed), maps optional `0:a:0?` instead of stripping audio.
+/// When a clip has multiple separate audio tracks (e.g. Track 1 game + Track 2 mic), social/Discord
+/// exports align timestamps (`aresample=async=1000`) and mix all unmuted tracks into one stereo AAC track.
+pub fn build_ffmpeg_args_with_audio_ordinals(
+    clip: &ClipRecord,
+    preset: ExportPresetId,
+    out_path: &Path,
+    render_node: Option<&str>,
+    audio_ordinals: Option<&[usize]>,
 ) -> Vec<String> {
     let mut args = vec!["-nostdin".into(), "-v".into(), "error".into(), "-y".into()];
     let trim_start = clip.trim_start_sec.max(0.0);
@@ -136,10 +206,79 @@ pub fn build_ffmpeg_args(
         format!("{kbps}k"),
         "-bufsize".into(),
         format!("{}k", kbps * 2),
-        "-c:a".into(),
-        "aac".into(),
-        "-b:a".into(),
-        "160k".into(),
+        "-map".into(),
+        "0:v:0".into(),
+    ]);
+
+    // Map & mix audio streams (preserving mic + game audio in single-track exports).
+    let Some(ordinals) = audio_ordinals else {
+        // Probe failed: preserve optional first audio stream rather than silently stripping audio.
+        args.extend([
+            "-map".into(),
+            "0:a:0?".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            out_path.to_string_lossy().into_owned(),
+        ]);
+        return args;
+    };
+
+    let active_tracks: Vec<(usize, f32)> = ordinals
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &stream_ord)| {
+            let state = clip.audio_tracks.get(pos);
+            match state {
+                Some(t) if t.muted || t.volume == 0 => None,
+                Some(t) => Some((stream_ord, (t.volume.min(200) as f32) / 100.0)),
+                None => Some((stream_ord, 1.0)),
+            }
+        })
+        .collect();
+
+    if active_tracks.is_empty() {
+        args.push("-an".into());
+    } else if active_tracks.len() == 1 {
+        let (ord, vol) = active_tracks[0];
+        if (vol - 1.0).abs() > 0.01 {
+            args.extend([
+                "-filter_complex".into(),
+                format!("[0:a:{ord}]aresample=async=1000,volume={vol:.2}[aout]"),
+                "-map".into(),
+                "[aout]".into(),
+            ]);
+        } else {
+            args.extend(["-map".into(), format!("0:a:{ord}")]);
+        }
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "160k".into()]);
+    } else {
+        let mut fc_parts = Vec::new();
+        let mut mix_inputs = String::new();
+        for (i, (stream_ord, vol)) in active_tracks.iter().enumerate() {
+            fc_parts.push(format!("[0:a:{stream_ord}]aresample=async=1000,volume={vol:.2}[a{i}]"));
+            mix_inputs.push_str(&format!("[a{i}]"));
+        }
+        fc_parts.push(format!(
+            "{mix_inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout]",
+            active_tracks.len()
+        ));
+        args.extend([
+            "-filter_complex".into(),
+            fc_parts.join(";"),
+            "-map".into(),
+            "[aout]".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+        ]);
+    }
+
+    args.extend([
         "-movflags".into(),
         "+faststart".into(),
         out_path.to_string_lossy().into_owned(),
@@ -179,7 +318,8 @@ pub fn run_export(
         seq,
         preset.ext()
     ));
-    let args = build_ffmpeg_args(clip, preset, &tmp_path, render_node);
+    let audio_ordinals = probe_audio_stream_ordinals(Path::new(&clip.path));
+    let args = build_ffmpeg_args_with_audio_ordinals(clip, preset, &tmp_path, render_node, audio_ordinals.as_deref());
 
     let mut cmd = Command::new("nice");
     cmd.args(["-n", "19", "ffmpeg"]).args(&args).stdin(Stdio::null());
@@ -276,5 +416,62 @@ mod tests {
         );
         assert!(b.iter().any(|x| x.contains("crop=ih*9/16")));
         assert!(b.contains(&"hevc_vaapi".to_string()));
+    }
+
+    #[test]
+    fn multitrack_export_mixes_audio_tracks_and_respects_mute() {
+        let mut c = sample_clip();
+        let mixed = build_ffmpeg_args_with_audio_ordinals(
+            &c,
+            ExportPresetId::Discord10,
+            Path::new("/tmp/out.mp4"),
+            None,
+            Some(&[0, 1]),
+        );
+        assert!(mixed
+            .iter()
+            .any(|x| x.contains("aresample=async=1000") && x.contains("amix=inputs=2") && x.contains("normalize=0")));
+        assert!(mixed.contains(&"[aout]".to_string()));
+
+        // Muting mic (index 1) should map only game stream cleanly without amix
+        c.audio_tracks[1].muted = true;
+        let only_game = build_ffmpeg_args_with_audio_ordinals(
+            &c,
+            ExportPresetId::Discord10,
+            Path::new("/tmp/out.mp4"),
+            None,
+            Some(&[0, 1]),
+        );
+        assert!(!only_game.iter().any(|x| x.contains("amix")));
+        assert!(only_game.contains(&"0:a:0".to_string()));
+
+        // Zero streams -> -an; probe failure (None) -> optional 0:a:0? (never silently strip audio)
+        let silent = build_ffmpeg_args_with_audio_ordinals(
+            &c,
+            ExportPresetId::Discord10,
+            Path::new("/tmp/out.mp4"),
+            None,
+            Some(&[]),
+        );
+        assert!(silent.contains(&"-an".to_string()));
+        let probe_err = build_ffmpeg_args_with_audio_ordinals(
+            &c,
+            ExportPresetId::Discord10,
+            Path::new("/tmp/out.mp4"),
+            None,
+            None,
+        );
+        assert!(probe_err.contains(&"0:a:0?".to_string()));
+
+        // MPEG-TS ffprobe JSON duplicates streams inside "programs"; must only return valid top-level ordinals.
+        let mpegts_json = r#"{
+            "programs": [{"streams": [{"index": 1, "sample_rate": "48000", "channels": 2}, {"index": 2, "sample_rate": "48000", "channels": 2}]}],
+            "streams": [
+                {"index": 1, "sample_rate": "0", "channels": 0},
+                {"index": 2, "sample_rate": "48000", "channels": 2},
+                {"index": 3, "sample_rate": "48000", "channels": 2}
+            ]
+        }"#;
+        assert_eq!(parse_ffprobe_audio_ordinals(mpegts_json).unwrap(), vec![1, 2]);
     }
 }

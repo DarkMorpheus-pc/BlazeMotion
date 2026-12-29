@@ -71,18 +71,116 @@ impl Action {
     }
 }
 
+fn default_audio_gain() -> u16 {
+    100
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
-    /// Desktop/game audio (monitor of the default output).
+    /// Desktop/game audio (monitor of the selected or default output).
     pub game: bool,
-    /// Microphone (default input). Off by default for privacy.
+    /// Microphone (selected or default input). Off by default for privacy.
     pub mic: bool,
+    /// Specific PipeWire sink `node.name` for desktop/game audio (`None` = system default output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_device: Option<String>,
+    /// Specific PipeWire source `node.name` for microphone (`None` = system default input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    /// Desktop/game audio gain in percent (`0..=200`, default `100`).
+    #[serde(default = "default_audio_gain")]
+    pub game_volume_pct: u16,
+    /// Microphone gain in percent (`0..=200`, default `100`).
+    #[serde(default = "default_audio_gain")]
+    pub mic_volume_pct: u16,
+    /// When `false` (default), desktop + mic are mixed into one stereo AAC track at clip save
+    /// so every player/browser/Discord plays both voices immediately.
+    /// When `true`, tracks are preserved as separate AAC streams (`-map 0`) for multitrack editing.
+    #[serde(default)]
+    pub separate_tracks: bool,
 }
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        AudioConfig { game: true, mic: false }
+        AudioConfig {
+            game: true,
+            mic: false,
+            game_device: None,
+            mic_device: None,
+            game_volume_pct: 100,
+            mic_volume_pct: 100,
+            separate_tracks: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputResolution {
+    /// Record at the monitor's native resolution without scaling.
+    #[default]
+    Native,
+    #[serde(rename = "1440p")]
+    P1440,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "720p")]
+    P720,
+}
+
+impl OutputResolution {
+    pub fn max_height(self) -> Option<i32> {
+        match self {
+            Self::Native => None,
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+        }
+    }
+
+    /// Compute aspect-preserving, even-aligned output dimensions without ever upscaling.
+    pub fn target_dims(self, src_w: i32, src_h: i32) -> (i32, i32) {
+        let base_w = (src_w.max(2)) & !1;
+        let base_h = (src_h.max(2)) & !1;
+        let Some(cap_h) = self.max_height() else {
+            return (base_w, base_h);
+        };
+        if base_h <= cap_h {
+            return (base_w, base_h);
+        }
+        let out_h = cap_h & !1;
+        let scaled_w = ((src_w as i64 * out_h as i64) / src_h.max(1) as i64) as i32;
+        let out_w = (scaled_w.max(2)) & !1;
+        (out_w, out_h)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    /// DRM connector name (e.g. `"eDP-1"`, `"DP-1"`). `None` = auto-pick first connected monitor on encoder GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    /// Output resolution cap (`native`, `1440p`, `1080p`, `720p`).
+    #[serde(default)]
+    pub resolution: OutputResolution,
+    /// Show mouse cursor in recordings (`true` = embedded cursor, `false` = hidden).
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        DisplayConfig {
+            monitor: None,
+            resolution: OutputResolution::Native,
+            show_cursor: true,
+        }
     }
 }
 
@@ -95,6 +193,7 @@ pub struct Config {
     pub bitrate_kbps: u32,
     pub fps: u32,
     pub audio: AudioConfig,
+    pub display: DisplayConfig,
     /// Where saved clips go (default `~/Videos/BlazeMotion`).
     pub clips_dir: Option<String>,
     /// Maximum total size of saved clips in GB (0 = unlimited).
@@ -122,6 +221,7 @@ impl Default for Config {
             bitrate_kbps: 20_000,
             fps: 60,
             audio: AudioConfig::default(),
+            display: DisplayConfig::default(),
             clips_dir: None,
             max_storage_gb: 50,
             auto_delete_oldest: true,
@@ -239,6 +339,30 @@ impl Config {
         }
         if self.gpu.mode == GpuMode::Manual && self.gpu.device.is_none() {
             return Err("gpu.mode = \"manual\" requires gpu.device (PCI slot, see `blazectl gpus`)".into());
+        }
+        if self.audio.game_volume_pct > 200 || self.audio.mic_volume_pct > 200 {
+            return Err("audio volume percent must be 0..=200".into());
+        }
+        for (field, dev) in [
+            ("audio.game_device", &self.audio.game_device),
+            ("audio.mic_device", &self.audio.mic_device),
+        ] {
+            if let Some(name) = dev {
+                if name.len() > 256 || name.chars().any(|c| c.is_control() || c == '\0') {
+                    return Err(format!("invalid {field} device name"));
+                }
+            }
+        }
+        if let Some(mon) = &self.display.monitor {
+            let trimmed = mon.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(format!("invalid display.monitor '{mon}'"));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for h in &self.hotkeys {
@@ -591,5 +715,46 @@ app_ids = ["foo.exe"]
             "[[hotkeys]]\naction=\"save-clip\"\ncombo=\"f8\"\n[[hotkeys]]\naction=\"bookmark\"\ncombo=\"F8\""
         )
         .is_err());
+        assert!(Config::parse("[audio]\nmic_volume_pct = 250").is_err());
+        assert!(Config::parse("[audio]\ngame_volume_pct = 201").is_err());
+        assert!(Config::parse("[display]\nmonitor = \"eDP-1;rm\"").is_err());
+        assert!(Config::parse("[display]\nmonitor = \"\"").is_err());
+    }
+
+    #[test]
+    fn audio_and_display_settings_parse_and_scale_aspect_ratio() {
+        let cfg = Config::parse(
+            r#"
+[audio]
+game = true
+mic = true
+game_device = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+mic_device = "bluez_input.8E:96:64:4E:77:97"
+game_volume_pct = 85
+mic_volume_pct = 130
+separate_tracks = true
+
+[display]
+monitor = "eDP-1"
+resolution = "720p"
+show_cursor = false
+"#,
+        )
+        .unwrap();
+        assert!(cfg.audio.mic);
+        assert_eq!(cfg.audio.game_volume_pct, 85);
+        assert_eq!(cfg.audio.mic_volume_pct, 130);
+        assert!(cfg.audio.separate_tracks);
+        assert_eq!(cfg.audio.mic_device.as_deref(), Some("bluez_input.8E:96:64:4E:77:97"));
+        assert_eq!(cfg.display.monitor.as_deref(), Some("eDP-1"));
+        assert_eq!(cfg.display.resolution, OutputResolution::P720);
+        assert!(!cfg.display.show_cursor);
+
+        // Scaling preserves aspect ratio, keeps even dims, and never upscales
+        assert_eq!(OutputResolution::Native.target_dims(1920, 1080), (1920, 1080));
+        assert_eq!(OutputResolution::P720.target_dims(1920, 1080), (1280, 720));
+        assert_eq!(OutputResolution::P1080.target_dims(2560, 1440), (1920, 1080));
+        assert_eq!(OutputResolution::P1440.target_dims(1920, 1080), (1920, 1080));
+        assert_eq!(OutputResolution::P720.target_dims(1920, 1200), (1152, 720));
     }
 }

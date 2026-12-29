@@ -6,7 +6,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import {
+  DaemonAudioConfig,
+  DaemonAudioNode,
   DaemonConfig,
+  DaemonDisplayConfig,
+  DaemonDisplayOutput,
   DaemonEvent,
   DaemonExportResult,
   DaemonGameProfile,
@@ -62,11 +66,14 @@ export default function App() {
 
   const [clips, setClips] = useState<GameClip[]>([]);
   const [folders, setFolders] = useState<string[]>(['Genel kayıtlar']);
+  const [rawAudioNodes, setRawAudioNodes] = useState<DaemonAudioNode[]>([]);
   const [pipewireNodes, setPipewireNodes] = useState<PipeWireAppNode[]>([]);
+  const [displays, setDisplays] = useState<DaemonDisplayOutput[]>([]);
 
   const [isSavingClip, setIsSavingClip] = useState(false);
   const [isProbingGpus, setIsProbingGpus] = useState(false);
   const [isRefreshingAudio, setIsRefreshingAudio] = useState(false);
+  const [isRefreshingDisplays, setIsRefreshingDisplays] = useState(false);
 
   const [selectedEditorClipId, setSelectedEditorClipId] = useState<string>('');
   const [exportingClip, setExportingClip] = useState<GameClip | null>(null);
@@ -157,6 +164,7 @@ export default function App() {
     setIsRefreshingAudio(true);
     try {
       const res = await daemonClient.listAudioNodes();
+      setRawAudioNodes(res.nodes);
       setPipewireNodes(daemonAudioNodesToUi(res.nodes));
     } catch (err) {
       showToast('PipeWire düğümleri okunamadı', String((err as Error)?.message ?? err));
@@ -165,20 +173,37 @@ export default function App() {
     }
   }, [showToast]);
 
+  const refreshDisplays = useCallback(async () => {
+    setIsRefreshingDisplays(true);
+    try {
+      const res = await daemonClient.listDisplays();
+      setDisplays(res.displays);
+    } catch (err) {
+      showToast('Ekran listesi okunamadı', String((err as Error)?.message ?? err));
+    } finally {
+      setIsRefreshingDisplays(false);
+    }
+  }, [showToast]);
+
   const bootstrapFromDaemon = useCallback(async () => {
     try {
-      const [st, cfg, toml, lib, gpus] = await Promise.all([
+      const [st, cfg, toml, lib, gpus, audioRes, dispRes] = await Promise.all([
         daemonClient.getStatus(),
         daemonClient.getConfig(),
         daemonClient.getConfigToml(),
         daemonClient.listClips(),
         daemonClient.getGpus(false),
+        daemonClient.listAudioNodes().catch(() => ({ nodes: [] as DaemonAudioNode[] })),
+        daemonClient.listDisplays().catch(() => ({ displays: [] as DaemonDisplayOutput[] })),
       ]);
       setDaemonOnline(true);
       setDaemonStatus(st);
       setDaemonConfig(cfg);
       setDaemonConfigToml(toml);
       setGpuReport(gpus);
+      setRawAudioNodes(audioRes.nodes);
+      setPipewireNodes(daemonAudioNodesToUi(audioRes.nodes));
+      setDisplays(dispRes.displays);
       const mapped = lib.clips.map(daemonClipToUi);
       setClips(mapped);
       setFolders(lib.folders.length > 0 ? lib.folders : ['Genel kayıtlar']);
@@ -420,20 +445,58 @@ export default function App() {
     }
   }, [daemonStatus?.capture_backend, refreshStatus, showToast]);
 
-  const handleToggleAudioTrack = useCallback(
-    (track: 'game' | 'mic', enabled: boolean) => {
+  const handleUpdateAudioConfig = useCallback(
+    (patch: Partial<DaemonAudioConfig>, toastTitle?: string) => {
       if (!daemonConfig) return;
+      const current: DaemonAudioConfig = {
+        game: daemonConfig.audio.game,
+        mic: daemonConfig.audio.mic,
+        game_device: daemonConfig.audio.game_device ?? null,
+        mic_device: daemonConfig.audio.mic_device ?? null,
+        game_volume_pct: daemonConfig.audio.game_volume_pct ?? 100,
+        mic_volume_pct: daemonConfig.audio.mic_volume_pct ?? 100,
+        separate_tracks: daemonConfig.audio.separate_tracks ?? false,
+      };
       saveDaemonConfig(
         {
           ...daemonConfig,
-          audio: { ...daemonConfig.audio, [track]: enabled },
+          audio: { ...current, ...patch },
         },
+        toastTitle
+      );
+    },
+    [daemonConfig, saveDaemonConfig]
+  );
+
+  const handleUpdateDisplayConfig = useCallback(
+    (patch: Partial<DaemonDisplayConfig>, toastTitle?: string) => {
+      if (!daemonConfig) return;
+      const current: DaemonDisplayConfig = {
+        monitor: daemonConfig.display?.monitor ?? null,
+        resolution: daemonConfig.display?.resolution ?? 'native',
+        show_cursor: daemonConfig.display?.show_cursor ?? true,
+      };
+      saveDaemonConfig(
+        {
+          ...daemonConfig,
+          display: { ...current, ...patch },
+        },
+        toastTitle
+      );
+    },
+    [daemonConfig, saveDaemonConfig]
+  );
+
+  const handleToggleAudioTrack = useCallback(
+    (track: 'game' | 'mic', enabled: boolean) => {
+      handleUpdateAudioConfig(
+        { [track]: enabled },
         track === 'mic'
           ? `Mikrofon kaydı ${enabled ? 'açıldı' : 'kapatıldı'}`
           : `Oyun/sistem sesi ${enabled ? 'açıldı' : 'kapatıldı'}`
       );
     },
-    [daemonConfig, saveDaemonConfig]
+    [handleUpdateAudioConfig]
   );
 
   const handleAddGameProfile = useCallback(
@@ -696,18 +759,26 @@ export default function App() {
               daemonConfig={daemonConfig}
               daemonConfigToml={daemonConfigToml}
               gpuReport={gpuReport}
+              audioNodes={rawAudioNodes}
+              displays={displays}
               isInGame={isInGame}
               isRecording={daemonOnline && daemonStatus?.capture_backend === 'recording'}
               isSavingClip={isSavingClip}
               isProbingGpus={isProbingGpus}
+              isRefreshingAudio={isRefreshingAudio}
+              isRefreshingDisplays={isRefreshingDisplays}
               recentClips={clips}
               pendingBookmarksCount={daemonStatus?.pending_bookmarks ?? 0}
               onUpdateSettings={handleUpdateSettings}
               onUpdateDaemonConfig={handleUpdateDaemonConfig}
+              onUpdateAudioConfig={handleUpdateAudioConfig}
+              onUpdateDisplayConfig={handleUpdateDisplayConfig}
               onUpdateHotkey={handleUpdateHotkey}
               onInstallNiriBinds={handleInstallNiriBinds}
               onTestSoundCue={handleTestSoundCue}
               onRefreshGpus={handleRefreshGpus}
+              onRefreshAudioNodes={refreshAudioNodes}
+              onRefreshDisplays={refreshDisplays}
               onResetDefaults={() => {
                 if (!daemonConfig) return;
                 saveDaemonConfig(
@@ -723,7 +794,20 @@ export default function App() {
                     osd_sound_cue: true,
                     stop_on_window_close: true,
                     gpu: { mode: 'auto', device: null, codec: 'auto' },
-                    audio: { game: true, mic: false },
+                    audio: {
+                      game: true,
+                      mic: false,
+                      game_device: null,
+                      mic_device: null,
+                      game_volume_pct: 100,
+                      mic_volume_pct: 100,
+                      separate_tracks: false,
+                    },
+                    display: {
+                      monitor: null,
+                      resolution: 'native',
+                      show_cursor: true,
+                    },
                   },
                   'Varsayılan ayarlar yüklendi'
                 );
@@ -788,6 +872,7 @@ export default function App() {
               isRefreshing={isRefreshingAudio}
               onRefreshNodes={refreshAudioNodes}
               onToggleAudioTrack={handleToggleAudioTrack}
+              onUpdateAudioConfig={handleUpdateAudioConfig}
             />
           )}
 

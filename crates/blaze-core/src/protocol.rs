@@ -7,7 +7,7 @@ use crate::clips::{ClipPatch, ClipRecord};
 use crate::config::Config;
 use crate::detect::GameInfo;
 use crate::export::ExportPresetId;
-use crate::gpu::{Candidate, Context as GpuContext, Selection};
+use crate::gpu::{Candidate, Context as GpuContext, DisplayOutput, Selection};
 use crate::session::{Event, PendingSync};
 use serde::{Deserialize, Serialize};
 
@@ -40,8 +40,9 @@ pub enum Request {
     DeleteClip { id: String },
     ListFolders,
     CreateFolder { name: String },
-    // ---- Audio & Export
+    // ---- Audio, Display & Export
     ListAudioNodes,
+    ListDisplays,
     ExportClip { id: String, preset: ExportPresetId },
 }
 
@@ -105,6 +106,11 @@ pub struct AudioNodesPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplaysPayload {
+    pub displays: Vec<DisplayOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
     pub event: Event,
 }
@@ -126,6 +132,7 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"cmd":"export_clip","id":"clip_1","preset":"discord-10"}"#).unwrap();
         assert_eq!(r, Request::ExportClip { id: "clip_1".into(), preset: ExportPresetId::Discord10 });
         assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"test_sound"}"#).unwrap(), Request::TestSound);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"list_displays"}"#).unwrap(), Request::ListDisplays);
         assert_eq!(serde_json::from_str::<Request>(r#"{"cmd":"shutdown"}"#).unwrap(), Request::Shutdown);
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"nope"}"#).is_err());
     }
